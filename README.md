@@ -49,7 +49,7 @@ sudo apt-get install -y build-essential clang flex bison g++ gawk \
 ## Hızlı Derleme (Tek Komut)
 
 ```bash
-git clone https://github.com/sarss58/openwrt-vc220-g3u-v2.git ~/vc220-kaynak
+git clone https://github.com/sarss58/vc220-g3u-v2-openwrt-acik-kaynak-derleme.git ~/vc220-kaynak
 cd ~/vc220-kaynak
 chmod +x scripts/hazirla.sh scripts/derle.sh
 ./scripts/derle.sh ~/openwrt-vc220-build
