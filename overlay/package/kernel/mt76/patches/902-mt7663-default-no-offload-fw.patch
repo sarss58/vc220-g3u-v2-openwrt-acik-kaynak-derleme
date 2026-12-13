@@ -1,0 +1,21 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: mt7615: disable client offload firmware by default
+
+MT7663 on TP-Link VC220-G3u v2 fails AP-mode client RX when using the
+default client-mode offload firmware (mt7663pr2h_rebb.bin,
+prefer_offload_fw=true): clients see the beacon but cannot associate
+and RX management frames never reach hostapd. Using the standard N9 AP
+firmware (mt7663_n9_rebb.bin, prefer_offload_fw=false) fixes 5 GHz AP
+association and full-speed throughput immediately.
+
+--- a/mt7615/mcu.c
++++ b/mt7615/mcu.c
+@@ -11,7 +11,7 @@
+ #include "mac.h"
+ #include "eeprom.h"
+ 
+-static bool prefer_offload_fw = true;
++static bool prefer_offload_fw = false;
+ module_param(prefer_offload_fw, bool, 0644);
+ MODULE_PARM_DESC(prefer_offload_fw,
+ 		 "Prefer client mode offload firmware (MT7663)");

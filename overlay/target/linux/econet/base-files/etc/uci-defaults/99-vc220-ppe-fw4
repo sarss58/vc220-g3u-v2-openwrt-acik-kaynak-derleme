@@ -1,0 +1,24 @@
+#!/bin/sh
+# VC220-G3u v2: Donanimsal PPE HWNAT ve fw4 VLAN offload varsayilanlari
+
+# 1. econet-eth ppe_enable=1 kalici modul parametresi
+echo "econet-eth ppe_enable=1" > /etc/modules.d/90-econet-eth
+
+# 2. fw4.uc: VLAN (eth1.35 -> eth1) donanimsal flowtable cozumlemesi
+if [ -f /usr/share/ucode/fw4.uc ] && ! grep -q "index(devname, '.')" /usr/share/ucode/fw4.uc; then
+	ucode - << 'EOF'
+import * as fs from 'fs';
+let p = '/usr/share/ucode/fw4.uc';
+let s = fs.readfile(p);
+s = replace(s, "case 'vlan':\n\t\tcase 'bridge':", "case 'vlan':\n\t\tcase '8021q':\n\t\tcase 'bridge':");
+s = replace(s, "switch (devstatus[devname]?.devtype) {", "switch (index(devname, '.') > 0 ? 'vlan' : devstatus[devname]?.devtype) {");
+fs.writefile(p, s);
+EOF
+fi
+
+# 3. Firewall donanimsal flow offload varsayilani
+uci -q set firewall.@defaults[0].flow_offloading='1'
+uci -q set firewall.@defaults[0].flow_offloading_hw='1'
+uci -q commit firewall
+
+exit 0

@@ -1,0 +1,19 @@
+[ -f /etc/board.json ] || exit 0
+ucode -e '
+import { readfile, writefile } from "fs";
+let raw = readfile("/etc/board.json");
+if (!raw) exit(0);
+let b = json(raw);
+if (b && !b.dsl) {
+	b.dsl = {
+		modem: {
+			type: "vdsl",
+			annex: "a",
+			tone: "av",
+			xfer_mode: "ptm"
+		}
+	};
+	writefile("/etc/board.json", sprintf("%.2J\n", b));
+}
+'
+exit 0

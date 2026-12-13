@@ -1,0 +1,1421 @@
+diff -Naur a/Kbuild b/Kbuild
+--- a/Kbuild	2026-01-27 11:28:27.000000000 +0300
++++ b/Kbuild	2026-12-09 09:14:07.009639041 +0300
+@@ -1,2 +1,2 @@
+ obj-m := econet-eth.o
+-econet-eth-y := econet_eth.o econet_eth_debug.o econet_qdma.o econet_port.o
+\ No newline at end of file
++econet-eth-y := econet_eth.o econet_eth_debug.o econet_qdma.o econet_port.o econet_ppe.o
+diff -Naur a/econet_eth.c b/econet_eth.c
+--- a/econet_eth.c	2026-12-09 09:14:19.953636593 +0300
++++ b/econet_eth.c	2026-12-09 09:14:19.981636587 +0300
+@@ -46,11 +46,12 @@
+ #include "qdma_desc.h"
+ #include "qdma_regs.h"
+ #include "econet_eth.h"
++#include "econet_ppe.h"
+ 
+ /* MT7530 switch configuration */
+ #define  PMCR_FORCE_FDX			BIT(1)
+ #define  PMCR_FORCE_LNK			BIT(0)
+ #define  PMCR_FORCE_SPEED_1000		BIT(3)
+ #define  PMCR_BACKOFF_EN		BIT(9)
+ #define  PMCR_BACKPR_EN			BIT(8)
+ #define  PMCR_MAC_MODE			BIT(16)
+@@ -293,6 +296,9 @@
+ 		unregister_netdev(eth->ports[i]);
+ 	}
+ 
++	en75_ppe_deinit(eth->pub.ppe);
++	eth->pub.ppe = NULL;
++
+ 	platform_set_drvdata(pdev, NULL);
+ }
+ 
+@@ -372,6 +378,14 @@
+ 		}
+ 	}
+ 
++	eth->pub.ppe = en75_ppe_init(&pdev->dev, &regs->fe[0], &regs->ppe[0],
++				     eth->ports);
++	if (IS_ERR(eth->pub.ppe)) {
++		dev_warn(&pdev->dev, "PPE baslatilamadi (%ld), yazilimsal yola devam ediliyor\n",
++			 PTR_ERR(eth->pub.ppe));
++		eth->pub.ppe = NULL;
++	}
++
+ 	for_each_child_of_node(pdev->dev.of_node, np) {
+ 		if (!of_device_is_compatible(np, "econet,eth-mac"))
+ 			continue;
+diff -Naur a/econet_eth.h b/econet_eth.h
+--- a/econet_eth.h	2026-01-27 11:28:27.000000000 +0300
++++ b/econet_eth.h	2026-12-09 09:14:07.009639041 +0300
+@@ -13,6 +13,7 @@
+ #include "gdm_regs.h"
+ 
+ struct en75_debug;
++struct en75_ppe;
+ 
+ struct en75_soc_data {
+ 	bool dscp_byte_swap;
+@@ -165,6 +166,7 @@
+ 
+ struct en75_eth {
+ 	struct device *dev;
++	struct en75_ppe *ppe;
+ };
+ 
+ /* Called in softirq context */
+diff -Naur a/econet_port.c b/econet_port.c
+--- a/econet_port.c	2026-12-09 09:14:19.953636593 +0300
++++ b/econet_port.c	2026-12-09 09:14:07.009639041 +0300
+@@ -14,6 +14,7 @@
+ #include <linux/of_net.h>
+ 
+ #include "econet_eth.h"
++#include "econet_ppe.h"
+ #include "gdm_regs.h"
+ #include "qdma_desc.h"
+ 
+@@ -131,11 +132,12 @@
+ 	struct en75_gdm_port *port = netdev_priv(dev);
+ 
+ 	en75_set_macaddr(port, dev->dev_addr);
+-	/* TODO: When the PPE is setup, we will want to route
+-	         evetything to that */
+-	en75_set_gdm_port_fwd_cfg(port,
+-				  port->fport == ETX_FPORT_GDM2 ?
+-				  ETX_FPORT_QDMA1_CPU : ETX_FPORT_QDMA0_CPU);
++	if (port->eth->ppe)
++		en75_set_gdm_port_fwd_cfg(port, ETX_FPORT_PPE);
++	else
++		en75_set_gdm_port_fwd_cfg(port,
++					  port->fport == ETX_FPORT_GDM2 ?
++					  ETX_FPORT_QDMA1_CPU : ETX_FPORT_QDMA0_CPU);
+ 
+ 	/* Stok fe_core.ko init_module: CDMA1/CDMA2 CRSN_QSEL0 (0x1fb50410 / 0x1fb51410) */
+ 	en75_wreg((en75_rreg(&port->regs->cpu_reason_priority_lo) & 0x3fffffffU) |
+@@ -431,8 +433,17 @@
+ 	} while (u64_stats_fetch_retry(&port->stats.syncp, start));
+ }
+ 
++static int en75_dev_setup_tc(struct net_device *dev,
++			     enum tc_setup_type type, void *type_data)
++{
++	struct en75_gdm_port *port = netdev_priv(dev);
++
++	return en75_ppe_setup_tc(port->eth->ppe, dev, type, type_data);
++}
++
+ static const struct net_device_ops en75_netdev_ops = {
+ 	.ndo_init		= en75_dev_init,
++	.ndo_setup_tc		= en75_dev_setup_tc,
+ 	.ndo_open		= en75_dev_open,
+ 	.ndo_stop		= en75_dev_stop,
+ 	.ndo_change_mtu		= en75_dev_change_mtu,
+@@ -484,7 +495,7 @@
+ 	 *   - TODO: When we get the PPE working, we will enable this for
+ 	 *           TC_SETUP_BLOCK / TC_SETUP_FT for NAT flow-table offloading.
+ 	 */
+-	ndev->hw_features = 0;
++	ndev->hw_features = eth->ppe ? NETIF_F_HW_TC : 0;
+ 
+ 	ndev->features |= ndev->hw_features;
+ 	ndev->vlan_features = ndev->hw_features;
+diff -Naur a/econet_ppe.c b/econet_ppe.c
+--- a/econet_ppe.c	1970-01-01 02:00:00.000000000 +0200
++++ b/econet_ppe.c	2026-12-09 09:14:19.981636587 +0300
+@@ -0,0 +1,988 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * EcoNet EN751221 (Big-Endian MIPS) Hardware PPE / Flow Offload Driver
++ *
++ * Linux 6.18 nf_flow_table (TC_SETUP_FT) üzerinden IPv4 NAT/NAPT + VLAN + PPPoE
++ * ve IPv6 5-Tuple donanımsal hızlandırma desteği.
++ */
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/if_ether.h>
++#include <linux/if_vlan.h>
++#include <linux/in.h>
++#include <linux/iopoll.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/jhash.h>
++#include <linux/module.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/tcp.h>
++#include <linux/udp.h>
++#include <net/flow_offload.h>
++
++#include "econet_ppe.h"
++
++/* Güvenli varsayılan: açıkça etkinleştirilene kadar kapalı (0) */
++static bool ppe_enable;
++module_param(ppe_enable, bool, 0444);
++MODULE_PARM_DESC(ppe_enable, "EN751221 donanimsal PPE hizlandirmayi ac (0=kapali, 1=acik)");
++
++/* WAN (GDM2 / VDSL2 PTM) hedef PSE portu: 2=GDM2 (varsayilan), 6=QDMA1_HWF */
++static unsigned int ppe_wan_dp = ETX_FPORT_GDM2;
++module_param(ppe_wan_dp, uint, 0644);
++MODULE_PARM_DESC(ppe_wan_dp, "WAN cikis PSE portu (2=GDM2, 6=QDMA1_HWF)");
++
++/* Bind esigi (paket/saniye) */
++static unsigned int ppe_bind_rate = 3;
++module_param(ppe_bind_rate, uint, 0444);
++MODULE_PARM_DESC(ppe_bind_rate, "PPE akis baglama esigi (pkt/s, varsayilan 3)");
++
++struct en75_flow_entry {
++	struct rhash_head node;
++	struct hlist_node bucket_node;
++	unsigned long cookie;
++	struct en75_foe_entry data;
++	u16 sw_bucket;
++	u16 hw_hash; /* 0xffff = henuz donanima baglanmadi */
++	unsigned long lastused;
++};
++
++static const struct rhashtable_params en75_flow_ht_params = {
++	.head_offset = offsetof(struct en75_flow_entry, node),
++	.key_offset = offsetof(struct en75_flow_entry, cookie),
++	.key_len = sizeof(unsigned long),
++	.automatic_shrinking = true,
++};
++
++bool en75_ppe_is_enabled(void)
++{
++	return ppe_enable;
++}
++
++static inline u32 ppe_r32(struct en75_ppe *ppe, u32 reg)
++{
++	return readl(ppe->ppe_base + reg);
++}
++
++static inline void ppe_w32(struct en75_ppe *ppe, u32 reg, u32 val)
++{
++	writel(val, ppe->ppe_base + reg);
++}
++
++static inline void ppe_m32(struct en75_ppe *ppe, u32 reg, u32 mask, u32 set)
++{
++	u32 val = ppe_r32(ppe, reg);
++
++	val = (val & ~mask) | set;
++	ppe_w32(ppe, reg, val);
++}
++
++static inline u16 en75_ppe_get_timestamp(struct en75_ppe *ppe)
++{
++	return readl(ppe->fe_base + EN75_FE_TIMESTAMP) & 0x7fffU;
++}
++
++/* Stok PpeCleanCache751221 / ppeCacheClearAll ile birebir uyumlu önbellek temizleme */
++static void en75_ppe_cache_clear_all(struct en75_ppe *ppe)
++{
++	u32 val;
++
++	if (!(ppe_r32(ppe, EN75_PPE_CAH_CTRL_751221) & EN75_PPE_CAH_CTRL_EN))
++		return;
++
++	ppe_m32(ppe, EN75_PPE_CAH_CTRL_751221, EN75_PPE_CAH_CTRL_EN, 0);
++	ppe_w32(ppe, EN75_PPE_CAH_CMD, EN75_PPE_CAH_CMD_CLEAR_ALL);
++	readl_poll_timeout_atomic(ppe->ppe_base + EN75_PPE_CAH_CMD, val,
++				  !(val & EN75_PPE_CAH_CMD_REQ), 1, 500);
++	ppe_m32(ppe, EN75_PPE_CAH_CTRL_751221, EN75_PPE_CAH_CTRL_EN,
++		EN75_PPE_CAH_CTRL_EN);
++	ppe->stats.cache_flush++;
++}
++
++static u16 en75_foe_sw_bucket(const struct en75_foe_entry *e)
++{
++	u32 pkt_type = FIELD_GET(EN75_FOE_IB1_PKT_TYPE, e->ib1);
++	u32 udp = FIELD_GET(EN75_FOE_IB1_UDP, e->ib1);
++	u32 h;
++
++	if (pkt_type == EN75_FOE_PKT_IPV4_HNAPT ||
++	    pkt_type == EN75_FOE_PKT_IPV4_HNAT) {
++		u32 ports = ((u32)e->ipv4.orig.sport << 16) | e->ipv4.orig.dport;
++
++		h = jhash_3words(e->ipv4.orig.sip, e->ipv4.orig.dip,
++				 ports ^ (udp << 31), 0x12345678U);
++	} else {
++		u32 words[9];
++		int i;
++
++		for (i = 0; i < 4; i++) {
++			words[i] = e->ipv6.sip[i];
++			words[4 + i] = e->ipv6.dip[i];
++		}
++		words[8] = (((u32)e->ipv6.sport << 16) | e->ipv6.dport) ^ (udp << 31);
++		h = jhash2(words, ARRAY_SIZE(words), 0x12345678U);
++	}
++
++	return h & EN75_PPE_SW_BUCKET_MASK;
++}
++
++static bool en75_foe_tuple_match(const struct en75_foe_entry *sw,
++				 const struct en75_foe_entry *hw)
++{
++	u32 sw_type = FIELD_GET(EN75_FOE_IB1_PKT_TYPE, sw->ib1);
++	u32 hw_type = FIELD_GET(EN75_FOE_IB1_PKT_TYPE, hw->ib1);
++
++	if (sw_type != hw_type)
++		return false;
++
++	if (FIELD_GET(EN75_FOE_IB1_UDP, sw->ib1) !=
++	    FIELD_GET(EN75_FOE_IB1_UDP, hw->ib1))
++		return false;
++
++	if (sw_type == EN75_FOE_PKT_IPV4_HNAPT ||
++	    sw_type == EN75_FOE_PKT_IPV4_HNAT) {
++		return sw->ipv4.orig.sip == hw->ipv4.orig.sip &&
++		       sw->ipv4.orig.dip == hw->ipv4.orig.dip &&
++		       sw->ipv4.orig.sport == hw->ipv4.orig.sport &&
++		       sw->ipv4.orig.dport == hw->ipv4.orig.dport;
++	}
++
++	if (sw_type == EN75_FOE_PKT_IPV6_5T_ROUTE) {
++		return memcmp(sw->ipv6.sip, hw->ipv6.sip, sizeof(sw->ipv6.sip)) == 0 &&
++		       memcmp(sw->ipv6.dip, hw->ipv6.dip, sizeof(sw->ipv6.dip)) == 0 &&
++		       sw->ipv6.sport == hw->ipv6.sport &&
++		       sw->ipv6.dport == hw->ipv6.dport;
++	}
++
++	return false;
++}
++
++static void en75_ppe_commit_hw_locked(struct en75_ppe *ppe,
++				      struct en75_flow_entry *entry,
++				      u16 hw_hash)
++{
++	struct en75_foe_entry *hwe = &ppe->foe_table[hw_hash];
++	u32 ib1;
++	u16 ts;
++
++	/* Önce gövdeyi (ib1 hariç 76 bayt) yaz */
++	memcpy(&hwe->raw, &entry->data.raw, sizeof(hwe->raw));
++
++	/* Yazma bariyeri: donanım BIND durumunu görmeden tüm alanlar RAM'de olmalı */
++	dma_wmb();
++
++	ts = en75_ppe_get_timestamp(ppe);
++	ib1 = entry->data.ib1;
++	ib1 &= ~(EN75_FOE_IB1_STATE | EN75_FOE_IB1_BIND_TS);
++	ib1 |= FIELD_PREP(EN75_FOE_IB1_STATE, EN75_FOE_STATE_BIND) |
++	       FIELD_PREP(EN75_FOE_IB1_BIND_TS, ts);
++
++	WRITE_ONCE(hwe->ib1, ib1);
++	dma_wmb();
++
++	en75_ppe_cache_clear_all(ppe);
++	entry->hw_hash = hw_hash;
++	entry->lastused = jiffies;
++	ppe->stats.bind_ok++;
++}
++
++static void en75_ppe_clear_hw_locked(struct en75_ppe *ppe,
++				     struct en75_flow_entry *entry)
++{
++	struct en75_foe_entry *hwe;
++	u32 ib1;
++
++	if (entry->hw_hash >= EN75_PPE_ENTRIES)
++		return;
++
++	hwe = &ppe->foe_table[entry->hw_hash];
++	ib1 = READ_ONCE(hwe->ib1);
++	ib1 &= ~EN75_FOE_IB1_STATE;
++	ib1 |= FIELD_PREP(EN75_FOE_IB1_STATE, EN75_FOE_STATE_INVALID);
++	WRITE_ONCE(hwe->ib1, ib1);
++	dma_wmb();
++
++	en75_ppe_cache_clear_all(ppe);
++	entry->hw_hash = 0xffff;
++}
++
++/* QDMA RX yolundan (softirq) çağrılır */
++void en75_ppe_check_skb(struct en75_ppe *ppe, struct sk_buff *skb,
++			u16 ppe_entry, u8 crsn)
++{
++	struct en75_foe_entry *hwe;
++	struct en75_foe_entry snap;
++	struct en75_flow_entry *entry;
++	u16 bucket;
++	bool matched = false;
++
++	if (likely(crsn != EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH))
++		return;
++
++	if (unlikely(!ppe || !ppe->enabled || ppe_entry >= EN75_PPE_ENTRIES))
++		return;
++
++	ppe->stats.rx_unbind_rate++;
++
++	spin_lock_bh(&ppe->lock);
++
++	hwe = &ppe->foe_table[ppe_entry];
++	snap.ib1 = READ_ONCE(hwe->ib1);
++	if (FIELD_GET(EN75_FOE_IB1_STATE, snap.ib1) == EN75_FOE_STATE_BIND)
++		goto unlock;
++
++	/* Yalnızca tuple kıyaslaması için başlık kısmını kopyala */
++	memcpy(&snap.raw, &hwe->raw, 40);
++	bucket = en75_foe_sw_bucket(&snap);
++
++	hlist_for_each_entry(entry, &ppe->sw_buckets[bucket], bucket_node) {
++		if (!en75_foe_tuple_match(&entry->data, &snap))
++			continue;
++
++		if (entry->hw_hash != 0xffff && entry->hw_hash != ppe_entry)
++			en75_ppe_clear_hw_locked(ppe, entry);
++
++		en75_ppe_commit_hw_locked(ppe, entry, ppe_entry);
++		matched = true;
++		break;
++	}
++
++	if (!matched)
++		ppe->stats.bind_miss++;
++
++unlock:
++	spin_unlock_bh(&ppe->lock);
++}
++
++/* Mangle (NAT/MAC düzenleme) yardımcı fonksiyonları */
++struct en75_flow_mangle_ctx {
++	struct ethhdr eth;
++	struct {
++		u32 sip;
++		u32 dip;
++		u16 sport;
++		u16 dport;
++	} v4;
++	struct {
++		u16 id;
++		u16 proto;
++	} vlans[2];
++	u8 vlan_num;
++	u16 pppoe_sid;
++	bool has_pppoe;
++	bool dec_ttl;
++};
++
++/*
++ * Linux nf_flow_table_offload.c içindeki flow_offload_eth_src / eth_dst,
++ * offset=4 için val/mask değerlerini Little-Endian varsayımıyla hazırlar:
++ *   - offset=0, mask=0          -> dmac[0..3] (val içinde doğrudan ağ bayt sırası)
++ *   - offset=4, mask=0xffff0000 -> dmac[4..5] (Big-Endian'da val'ın alt 16 biti)
++ *   - offset=4, mask=0x0000ffff -> smac[0..1] (Big-Endian'da val'ın üst 16 biti)
++ *   - offset=8, mask=0          -> smac[2..5] (val içinde doğrudan ağ bayt sırası)
++ */
++static int en75_flow_mangle_eth(const struct flow_action_entry *act,
++				struct ethhdr *eth)
++{
++	u32 val = act->mangle.val;
++	u32 mask = act->mangle.mask;
++
++	switch (act->mangle.offset) {
++	case 0:
++		if (mask != 0)
++			return -EOPNOTSUPP;
++		memcpy(&eth->h_dest[0], &val, 4);
++		return 0;
++	case 4:
++		if (mask == ~0x0000ffffU) {
++			eth->h_dest[4] = (val >> 8) & 0xff;
++			eth->h_dest[5] = val & 0xff;
++			return 0;
++		}
++		if (mask == ~0xffff0000U) {
++			eth->h_source[0] = (val >> 24) & 0xff;
++			eth->h_source[1] = (val >> 16) & 0xff;
++			return 0;
++		}
++		return -EOPNOTSUPP;
++	case 8:
++		if (mask != 0)
++			return -EOPNOTSUPP;
++		memcpy(&eth->h_source[2], &val, 4);
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int en75_flow_mangle_ipv4(const struct flow_action_entry *act,
++				 struct en75_flow_mangle_ctx *ctx)
++{
++	u32 val = act->mangle.val;
++	u32 mask = act->mangle.mask;
++
++	switch (act->mangle.offset) {
++	case offsetof(struct iphdr, saddr):
++		ctx->v4.sip = (ctx->v4.sip & mask) | val;
++		return 0;
++	case offsetof(struct iphdr, daddr):
++		ctx->v4.dip = (ctx->v4.dip & mask) | val;
++		return 0;
++	case offsetof(struct iphdr, ttl):
++		/* nf_flow_table TTL azaltmayı mangle ile bildirir */
++		ctx->dec_ttl = true;
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int en75_flow_mangle_ports(const struct flow_action_entry *act,
++				  struct en75_flow_mangle_ctx *ctx)
++{
++	u32 val = ntohl(act->mangle.val);
++	u32 mask = ntohl(act->mangle.mask);
++	u32 ports;
++
++	switch (act->mangle.offset) {
++	case 0:
++		ports = ((u32)ctx->v4.sport << 16) | ctx->v4.dport;
++		ports = (ports & mask) | val;
++		ctx->v4.sport = ports >> 16;
++		ctx->v4.dport = ports & 0xffffU;
++		return 0;
++	case 2:
++		ctx->v4.dport = val & 0xffffU;
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static void en75_foe_fill_l2(struct en75_foe_entry *foe,
++			     const struct en75_flow_mangle_ctx *ctx,
++			     bool is_ipv6)
++{
++	struct en75_foe_l2_info *l2 = is_ipv6 ? &foe->ipv6.l2 : &foe->ipv4.l2;
++	u32 vpm = EN75_FOE_VPM_NONE;
++
++	ether_addr_copy(l2->dmac, ctx->eth.h_dest);
++	ether_addr_copy(l2->smac, ctx->eth.h_source);
++
++	if (ctx->vlan_num >= 1) {
++		l2->vlan1 = ctx->vlans[0].id;
++		if (ctx->vlans[0].proto == ETH_P_8021AD) {
++			l2->etype = ETH_P_8021AD;
++			vpm = EN75_FOE_VPM_88A8;
++		} else {
++			l2->etype = ETH_P_8021Q;
++			vpm = EN75_FOE_VPM_8100;
++		}
++	}
++	if (ctx->vlan_num >= 2)
++		l2->vlan2 = ctx->vlans[1].id;
++
++	if (ctx->has_pppoe) {
++		l2->pppoe_id = ctx->pppoe_sid;
++		foe->ib1 |= EN75_FOE_IB1_BIND_PPPOE;
++	}
++
++	foe->ib1 |= FIELD_PREP(EN75_FOE_IB1_BIND_VLAN_LAYER, ctx->vlan_num) |
++		    FIELD_PREP(EN75_FOE_IB1_BIND_VPM, vpm);
++}
++
++static int en75_ppe_flow_replace(struct en75_ppe *ppe,
++				 struct flow_cls_offload *f)
++{
++	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	struct flow_action_entry *act;
++	struct net_device *odev = NULL;
++	struct en75_flow_mangle_ctx ctx = {};
++	struct en75_foe_entry foe = {};
++	struct en75_flow_entry *entry;
++	u16 addr_type = 0;
++	u8 l4proto = 0;
++	u32 dp, ib2 = 0;
++	bool is_ipv6 = false;
++	int i, err;
++
++	if (rhashtable_lookup_fast(&ppe->flow_table, &f->cookie,
++				   en75_flow_ht_params))
++		return -EEXIST;
++
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
++		return -EOPNOTSUPP;
++
++	{
++		struct flow_match_basic basic;
++		struct flow_match_control ctrl;
++
++		flow_rule_match_basic(rule, &basic);
++		flow_rule_match_control(rule, &ctrl);
++		l4proto = basic.key->ip_proto;
++		addr_type = ctrl.key->addr_type;
++	}
++
++	if (l4proto != IPPROTO_TCP && l4proto != IPPROTO_UDP)
++		return -EOPNOTSUPP;
++
++	if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
++		struct flow_match_ipv4_addrs addrs;
++		struct flow_match_ports ports;
++
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS))
++			return -EOPNOTSUPP;
++
++		flow_rule_match_ipv4_addrs(rule, &addrs);
++		flow_rule_match_ports(rule, &ports);
++
++		foe.ib1 = FIELD_PREP(EN75_FOE_IB1_PKT_TYPE,
++				     EN75_FOE_PKT_IPV4_HNAPT);
++		if (l4proto == IPPROTO_UDP)
++			foe.ib1 |= EN75_FOE_IB1_UDP;
++
++		foe.ipv4.orig.sip = ntohl(addrs.key->src);
++		foe.ipv4.orig.dip = ntohl(addrs.key->dst);
++		foe.ipv4.orig.sport = ntohs(ports.key->src);
++		foe.ipv4.orig.dport = ntohs(ports.key->dst);
++
++		ctx.v4.sip = foe.ipv4.orig.sip;
++		ctx.v4.dip = foe.ipv4.orig.dip;
++		ctx.v4.sport = foe.ipv4.orig.sport;
++		ctx.v4.dport = foe.ipv4.orig.dport;
++	} else if (addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS) {
++		struct flow_match_ipv6_addrs addrs;
++		struct flow_match_ports ports;
++
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS))
++			return -EOPNOTSUPP;
++
++		flow_rule_match_ipv6_addrs(rule, &addrs);
++		flow_rule_match_ports(rule, &ports);
++
++		is_ipv6 = true;
++		foe.ib1 = FIELD_PREP(EN75_FOE_IB1_PKT_TYPE,
++				     EN75_FOE_PKT_IPV6_5T_ROUTE);
++		if (l4proto == IPPROTO_UDP)
++			foe.ib1 |= EN75_FOE_IB1_UDP;
++
++		for (i = 0; i < 4; i++) {
++			foe.ipv6.sip[i] = ntohl(addrs.key->src.s6_addr32[i]);
++			foe.ipv6.dip[i] = ntohl(addrs.key->dst.s6_addr32[i]);
++		}
++		foe.ipv6.sport = ntohs(ports.key->src);
++		foe.ipv6.dport = ntohs(ports.key->dst);
++	} else {
++		return -EOPNOTSUPP;
++	}
++
++	/* Varsayılan olarak yönlendirilen paketlerde TTL azaltılır */
++	ctx.dec_ttl = true;
++
++	flow_action_for_each(i, act, &rule->action) {
++		switch (act->id) {
++		case FLOW_ACTION_MANGLE:
++			if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_ETH) {
++				err = en75_flow_mangle_eth(act, &ctx.eth);
++			} else if (!is_ipv6 &&
++				   act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_IP4) {
++				err = en75_flow_mangle_ipv4(act, &ctx);
++			} else if (!is_ipv6 &&
++				   (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_TCP ||
++				    act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_UDP)) {
++				err = en75_flow_mangle_ports(act, &ctx);
++			} else if (is_ipv6 &&
++				   act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_IP6 &&
++				   act->mangle.offset == offsetof(struct ipv6hdr, hop_limit)) {
++				ctx.dec_ttl = true;
++				err = 0;
++			} else {
++				return -EOPNOTSUPP;
++			}
++			if (err)
++				return err;
++			break;
++		case FLOW_ACTION_REDIRECT:
++			odev = act->dev;
++			break;
++		case FLOW_ACTION_VLAN_PUSH:
++			if (ctx.vlan_num >= 2)
++				return -EOPNOTSUPP;
++			ctx.vlans[ctx.vlan_num].id = act->vlan.vid;
++			ctx.vlans[ctx.vlan_num].proto = ntohs(act->vlan.proto);
++			ctx.vlan_num++;
++			break;
++		case FLOW_ACTION_VLAN_POP:
++			/* PPE giriş VLAN'ı otomatik soyar, çıkışta vlan_layer ile yeniden yazar */
++			break;
++		case FLOW_ACTION_PPPOE_PUSH:
++			if (ctx.has_pppoe)
++				return -EOPNOTSUPP;
++			ctx.pppoe_sid = act->pppoe.sid;
++			ctx.has_pppoe = true;
++			break;
++		case FLOW_ACTION_CSUM:
++			/* Donanım IP/L4 checksum'ı otomatik yeniden hesaplar */
++			break;
++		default:
++			return -EOPNOTSUPP;
++		}
++	}
++
++	if (!odev)
++		return -EOPNOTSUPP;
++
++	if (is_vlan_dev(odev))
++		odev = vlan_dev_real_dev(odev);
++
++	if (odev == ppe->ports[0]) {
++		dp = ETX_FPORT_GDM1;
++	} else if (odev == ppe->ports[1]) {
++		dp = ppe_wan_dp;
++	} else {
++		return -EOPNOTSUPP;
++	}
++
++	if (ctx.dec_ttl)
++		foe.ib1 |= EN75_FOE_IB1_BIND_TTL;
++
++	/* EN751221 PPE: kullanilmayan acnt ve meter gruplari 63 (0x3f = bypass) olmali */
++	ib2 = FIELD_PREP(EN75_FOE_IB2_DP, dp) |
++	      FIELD_PREP(EN75_FOE_IB2_ACNT_GRP, 63) |
++	      FIELD_PREP(EN75_FOE_IB2_METER_GRP, 63);
++
++	if (is_ipv6) {
++		foe.ipv6.ib2 = ib2;
++	} else {
++		foe.ipv4.ib2 = ib2;
++		foe.ipv4.new_t.sip = ctx.v4.sip;
++		foe.ipv4.new_t.dip = ctx.v4.dip;
++		foe.ipv4.new_t.sport = ctx.v4.sport;
++		foe.ipv4.new_t.dport = ctx.v4.dport;
++	}
++
++	en75_foe_fill_l2(&foe, &ctx, is_ipv6);
++
++	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++	if (!entry)
++		return -ENOMEM;
++
++	entry->cookie = f->cookie;
++	entry->data = foe;
++	entry->sw_bucket = en75_foe_sw_bucket(&foe);
++	entry->hw_hash = 0xffff;
++	entry->lastused = jiffies;
++
++	err = rhashtable_insert_fast(&ppe->flow_table, &entry->node,
++				     en75_flow_ht_params);
++	if (err) {
++		kfree(entry);
++		return err;
++	}
++
++	spin_lock_bh(&ppe->lock);
++	hlist_add_head(&entry->bucket_node, &ppe->sw_buckets[entry->sw_bucket]);
++	ppe->stats.flow_add++;
++	spin_unlock_bh(&ppe->lock);
++
++	return 0;
++}
++
++static int en75_ppe_flow_destroy(struct en75_ppe *ppe,
++				 struct flow_cls_offload *f)
++{
++	struct en75_flow_entry *entry;
++
++	entry = rhashtable_lookup_fast(&ppe->flow_table, &f->cookie,
++				       en75_flow_ht_params);
++	if (!entry)
++		return -ENOENT;
++
++	rhashtable_remove_fast(&ppe->flow_table, &entry->node,
++			       en75_flow_ht_params);
++
++	spin_lock_bh(&ppe->lock);
++	hlist_del(&entry->bucket_node);
++	en75_ppe_clear_hw_locked(ppe, entry);
++	ppe->stats.flow_del++;
++	spin_unlock_bh(&ppe->lock);
++
++	kfree(entry);
++	return 0;
++}
++
++static int en75_ppe_flow_stats(struct en75_ppe *ppe,
++			       struct flow_cls_offload *f)
++{
++	struct en75_flow_entry *entry;
++	unsigned long lastused;
++
++	entry = rhashtable_lookup_fast(&ppe->flow_table, &f->cookie,
++				       en75_flow_ht_params);
++	if (!entry)
++		return -ENOENT;
++
++	spin_lock_bh(&ppe->lock);
++	lastused = entry->lastused;
++	if (entry->hw_hash < EN75_PPE_ENTRIES) {
++		u32 ib1 = READ_ONCE(ppe->foe_table[entry->hw_hash].ib1);
++
++		if (FIELD_GET(EN75_FOE_IB1_STATE, ib1) == EN75_FOE_STATE_BIND) {
++			u16 now = en75_ppe_get_timestamp(ppe);
++			u16 ts = FIELD_GET(EN75_FOE_IB1_BIND_TS, ib1);
++			u16 delta = (now - ts) & 0x7fffU;
++
++			lastused = jiffies - delta * HZ;
++			entry->lastused = lastused;
++		} else {
++			entry->hw_hash = 0xffff;
++		}
++	}
++	spin_unlock_bh(&ppe->lock);
++
++	f->stats.lastused = lastused;
++	return 0;
++}
++
++static int en75_ppe_tc_block_cb(enum tc_setup_type type, void *type_data,
++				void *cb_priv)
++{
++	struct en75_ppe *ppe = cb_priv;
++	struct flow_cls_offload *cls = type_data;
++	int err;
++
++	if (!ppe || !ppe->enabled)
++		return -EOPNOTSUPP;
++
++	if (type != TC_SETUP_CLSFLOWER)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&ppe->tc_lock);
++	switch (cls->command) {
++	case FLOW_CLS_REPLACE:
++		err = en75_ppe_flow_replace(ppe, cls);
++		break;
++	case FLOW_CLS_DESTROY:
++		err = en75_ppe_flow_destroy(ppe, cls);
++		break;
++	case FLOW_CLS_STATS:
++		err = en75_ppe_flow_stats(ppe, cls);
++		break;
++	default:
++		err = -EOPNOTSUPP;
++		break;
++	}
++	mutex_unlock(&ppe->tc_lock);
++
++	return err;
++}
++
++int en75_ppe_setup_tc(struct en75_ppe *ppe, struct net_device *dev,
++		      enum tc_setup_type type, void *type_data)
++{
++	static LIST_HEAD(block_cb_list);
++	struct flow_block_offload *f = type_data;
++	struct flow_block_cb *block_cb;
++
++	if (!ppe || !ppe->enabled)
++		return -EOPNOTSUPP;
++
++	if (type != TC_SETUP_BLOCK && type != TC_SETUP_FT)
++		return -EOPNOTSUPP;
++
++	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++
++	f->driver_block_list = &block_cb_list;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		/* eth0 ve eth1 aynı tek PPE'yi paylaşır: cb_ident = ppe kullanarak
++		 * aynı flowtable'a çift callback (ve -EEXIST) oluşmasını önle.
++		 */
++		block_cb = flow_block_cb_lookup(f->block, en75_ppe_tc_block_cb, ppe);
++		if (block_cb) {
++			flow_block_cb_incref(block_cb);
++			return 0;
++		}
++		block_cb = flow_block_cb_alloc(en75_ppe_tc_block_cb, ppe, ppe, NULL);
++		if (IS_ERR(block_cb))
++			return PTR_ERR(block_cb);
++
++		flow_block_cb_incref(block_cb);
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block, en75_ppe_tc_block_cb, ppe);
++		if (!block_cb)
++			return -ENOENT;
++
++		if (!flow_block_cb_decref(block_cb)) {
++			flow_block_cb_remove(block_cb, f);
++			list_del(&block_cb->driver_list);
++		}
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++/* debugfs: PPE register dökümü */
++static int en75_ppe_regs_show(struct seq_file *m, void *v)
++{
++	struct en75_ppe *ppe = m->private;
++	static const struct {
++		const char *name;
++		u32 off;
++	} regs[] = {
++		{ "PPE_GLO_CFG",     EN75_PPE_GLO_CFG },
++		{ "PPE_FLOW_CFG",    EN75_PPE_FLOW_CFG },
++		{ "PPE_IP_PROT_CHK", EN75_PPE_IP_PROT_CHK },
++		{ "PPE_TB_CFG",      EN75_PPE_TB_CFG },
++		{ "PPE_TB_BASE",     EN75_PPE_TB_BASE },
++		{ "PPE_TB_USED",     EN75_PPE_TB_USED },
++		{ "PPE_BNDR",        EN75_PPE_BNDR },
++		{ "PPE_BIND_LMT_0",  EN75_PPE_BIND_LMT_0 },
++		{ "PPE_BIND_LMT_1",  EN75_PPE_BIND_LMT_1 },
++		{ "PPE_KA",          EN75_PPE_KA },
++		{ "PPE_UNB_AGE",     EN75_PPE_UNB_AGE },
++		{ "PPE_BND_AGE_0",   EN75_PPE_BND_AGE_0 },
++		{ "PPE_BND_AGE_1",   EN75_PPE_BND_AGE_1 },
++		{ "PPE_HASH_SEED",   EN75_PPE_HASH_SEED },
++		{ "PPE_DFP_CPORT",   EN75_PPE_DFP_CPORT },
++		{ "PPE_VLAN_TPID",   EN75_PPE_VLAN_TPID },
++		{ "PPE_CAH_CMD",     EN75_PPE_CAH_CMD },
++		{ "PPE_CAH_CTRL_75", EN75_PPE_CAH_CTRL_751221 },
++		{ "PPE_CRSN_MASK",   EN75_PPE_CRSN_MASK },
++	};
++	int i;
++
++	seq_printf(m, "FE_TIMESTAMP   (0x010): 0x%08x\n",
++		   readl(ppe->fe_base + EN75_FE_TIMESTAMP));
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		seq_printf(m, "%-15s(0x%03x): 0x%08x\n",
++			   regs[i].name, regs[i].off, ppe_r32(ppe, regs[i].off));
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(en75_ppe_regs);
++
++/* debugfs: istatistikler */
++static int en75_ppe_stats_show(struct seq_file *m, void *v)
++{
++	struct en75_ppe *ppe = m->private;
++
++	seq_printf(m, "enabled        : %d\n", ppe->enabled);
++	seq_printf(m, "wan_dp         : %u\n", ppe_wan_dp);
++	seq_printf(m, "foe_entries    : %u\n", EN75_PPE_ENTRIES);
++	seq_printf(m, "tb_used        : %u\n", ppe_r32(ppe, EN75_PPE_TB_USED) & 0x3fffU);
++	seq_printf(m, "rx_unbind_rate : %llu\n", ppe->stats.rx_unbind_rate);
++	seq_printf(m, "bind_ok        : %llu\n", ppe->stats.bind_ok);
++	seq_printf(m, "bind_miss      : %llu\n", ppe->stats.bind_miss);
++	seq_printf(m, "flow_add       : %llu\n", ppe->stats.flow_add);
++	seq_printf(m, "flow_del       : %llu\n", ppe->stats.flow_del);
++	seq_printf(m, "cache_flush    : %llu\n", ppe->stats.cache_flush);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(en75_ppe_stats);
++
++/* debugfs: aktif FOE tablo girişleri */
++static int en75_ppe_entries_show(struct seq_file *m, void *v)
++{
++	struct en75_ppe *ppe = m->private;
++	static const char * const state_str[] = { "INV", "UNB", "BND", "FIN" };
++	int i;
++
++	for (i = 0; i < EN75_PPE_ENTRIES; i++) {
++		struct en75_foe_entry *e = &ppe->foe_table[i];
++		u32 ib1 = READ_ONCE(e->ib1);
++		u32 state = FIELD_GET(EN75_FOE_IB1_STATE, ib1);
++		u32 ptype = FIELD_GET(EN75_FOE_IB1_PKT_TYPE, ib1);
++
++		if (state == EN75_FOE_STATE_INVALID)
++			continue;
++
++		if (ptype == EN75_FOE_PKT_IPV4_HNAPT ||
++		    ptype == EN75_FOE_PKT_IPV4_HNAT) {
++			__be32 osip = htonl(e->ipv4.orig.sip);
++			__be32 odip = htonl(e->ipv4.orig.dip);
++			__be32 nsip = htonl(e->ipv4.new_t.sip);
++			__be32 ndip = htonl(e->ipv4.new_t.dip);
++
++			seq_printf(m, "[%04x] %s IPv4-%s %pI4:%u->%pI4:%u => %pI4:%u->%pI4:%u dp=%lu vid=%u pppoe=%u ts=%lu\n",
++				   i, state_str[state],
++				   (ib1 & EN75_FOE_IB1_UDP) ? "UDP" : "TCP",
++				   &osip, e->ipv4.orig.sport,
++				   &odip, e->ipv4.orig.dport,
++				   &nsip, e->ipv4.new_t.sport,
++				   &ndip, e->ipv4.new_t.dport,
++				   FIELD_GET(EN75_FOE_IB2_DP, e->ipv4.ib2),
++				   e->ipv4.l2.vlan1,
++				   (ib1 & EN75_FOE_IB1_BIND_PPPOE) ? e->ipv4.l2.pppoe_id : 0,
++				   FIELD_GET(EN75_FOE_IB1_BIND_TS, ib1));
++		} else {
++			seq_printf(m, "[%04x] %s type=%u ib1=0x%08x dp=%lu\n",
++				   i, state_str[state], ptype, ib1,
++				   FIELD_GET(EN75_FOE_IB2_DP, e->ipv6.ib2));
++		}
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(en75_ppe_entries);
++
++static void en75_ppe_hw_start(struct en75_ppe *ppe)
++{
++	u32 tb_cfg, flow_cfg, glo_cfg;
++
++	/* 1. FOE tablo taban adresi ve hash tohumu */
++	ppe_w32(ppe, EN75_PPE_TB_BASE, (u32)ppe->foe_phys);
++	ppe_w32(ppe, EN75_PPE_HASH_SEED, 0x12345678U);
++	ppe_w32(ppe, EN75_PPE_IP_PROT_CHK, 0xffffffffU);
++
++	/* 2. Varsayılan CPU portu: GDM1(1)->QDMA0_CPU(0), GDM2(2)->QDMA1_CPU(5) */
++	ppe_w32(ppe, EN75_PPE_DFP_CPORT, 0x00000500U);
++
++	/* 3. Tablo yapılandırması: 4096 giriş, 80 B, search_miss=3, aging açık, keepalive=0, hash_mode=3 */
++	tb_cfg = FIELD_PREP(EN75_PPE_TB_CFG_ENTRY_NUM, EN75_PPE_ENTRIES_SHIFT) |
++		 EN75_PPE_TB_CFG_ENTRY_80B |
++		 FIELD_PREP(EN75_PPE_TB_CFG_SEARCH_MISS, 3) |
++		 EN75_PPE_TB_CFG_AGE_NON_L4 |
++		 EN75_PPE_TB_CFG_AGE_UNBIND |
++		 EN75_PPE_TB_CFG_AGE_TCP |
++		 EN75_PPE_TB_CFG_AGE_UDP |
++		 EN75_PPE_TB_CFG_AGE_TCP_FIN |
++		 FIELD_PREP(EN75_PPE_TB_CFG_KEEPALIVE, 0) |
++		 FIELD_PREP(EN75_PPE_TB_CFG_HASH_MODE, 3);
++	ppe_w32(ppe, EN75_PPE_TB_CFG, tb_cfg);
++
++	/* 3b. Çıkış çerçeve MTU sınırları (Ethernet + PPPoE + 0..3 VLAN katmanı için güvenli marj) */
++	ppe_w32(ppe, EN75_PPE_MTU_DRP, 0);
++	ppe_w32(ppe, EN75_PPE_MTU_VLYR_0, (1526U << 16) | 1522U);
++	ppe_w32(ppe, EN75_PPE_MTU_VLYR_1, (1534U << 16) | 1530U);
++
++	/* 4. Bind eşiği, limitler ve yaşlandırma süreleri (stok init_module uyumlu) */
++	ppe_w32(ppe, EN75_PPE_BNDR, ppe_bind_rate ? ppe_bind_rate : 1);
++	ppe_w32(ppe, EN75_PPE_BIND_LMT_0, (800U << 16) | 1600U);
++	ppe_w32(ppe, EN75_PPE_BIND_LMT_1, (1U << 16) | 400U);
++	ppe_w32(ppe, EN75_PPE_KA, (1U << 24) | (1U << 16) | 1U);
++	ppe_w32(ppe, EN75_PPE_UNB_AGE, (1000U << 16) | 3U);
++	ppe_w32(ppe, EN75_PPE_BND_AGE_0, (15U << 16) | 15U);
++	ppe_w32(ppe, EN75_PPE_BND_AGE_1, (5U << 16) | 15U);
++
++	/* 5. EN751221 PPE önbelleğini aç */
++	ppe_w32(ppe, EN75_PPE_CAH_CTRL_751221, EN75_PPE_CAH_CTRL_INIT_VAL);
++
++	/* 6. Desteklenen akış tipleri (IPv4 NAT/NAPT + IPv6 3T/5T) */
++	flow_cfg = EN75_PPE_FLOW_IP4_NAT |
++		   EN75_PPE_FLOW_IP4_NAPT |
++		   EN75_PPE_FLOW_IP4_NAT_FRAG |
++		   EN75_PPE_FLOW_IP6_3T_ROUTE |
++		   EN75_PPE_FLOW_IP6_5T_ROUTE |
++		   EN75_PPE_FLOW_IP4_TCP_FRAG |
++		   EN75_PPE_FLOW_IP4_UDP_FRAG;
++	ppe_w32(ppe, EN75_PPE_FLOW_CFG, flow_cfg);
++
++	/* 7. PPE'yi Big-Endian DMA (BSWAP=1) ile başlat */
++	glo_cfg = EN75_PPE_GLO_CFG_EN |
++		  EN75_PPE_GLO_CFG_TSID_EN |
++		  EN75_PPE_GLO_CFG_BSWAP |
++		  EN75_PPE_GLO_CFG_PSE_HASH_OFS |
++		  EN75_PPE_GLO_CFG_FLOW_DROP_KA |
++		  EN75_PPE_GLO_CFG_FLOW_DROP_UPD;
++	ppe_w32(ppe, EN75_PPE_GLO_CFG, glo_cfg);
++
++	en75_ppe_cache_clear_all(ppe);
++}
++
++static void en75_ppe_hw_stop(struct en75_ppe *ppe)
++{
++	ppe_w32(ppe, EN75_PPE_GLO_CFG, 0);
++	ppe_w32(ppe, EN75_PPE_FLOW_CFG, 0);
++	ppe_w32(ppe, EN75_PPE_CAH_CTRL_751221, 0);
++}
++
++struct en75_ppe *en75_ppe_init(struct device *dev,
++			       void __iomem *fe_base,
++			       void __iomem *ppe_base,
++			       struct net_device **ports)
++{
++	struct en75_ppe *ppe;
++	size_t table_size = EN75_PPE_ENTRIES * sizeof(struct en75_foe_entry);
++	int i, err;
++
++	if (!ppe_enable)
++		return NULL;
++
++	ppe = devm_kzalloc(dev, sizeof(*ppe), GFP_KERNEL);
++	if (!ppe)
++		return ERR_PTR(-ENOMEM);
++
++	ppe->dev = dev;
++	ppe->fe_base = fe_base;
++	ppe->ppe_base = ppe_base;
++	ppe->ports = ports;
++	spin_lock_init(&ppe->lock);
++	mutex_init(&ppe->tc_lock);
++
++	for (i = 0; i < EN75_PPE_SW_BUCKETS; i++)
++		INIT_HLIST_HEAD(&ppe->sw_buckets[i]);
++
++	err = rhashtable_init(&ppe->flow_table, &en75_flow_ht_params);
++	if (err)
++		return ERR_PTR(err);
++
++	ppe->foe_table = dma_alloc_coherent(dev, table_size, &ppe->foe_phys,
++					    GFP_KERNEL);
++	if (!ppe->foe_table) {
++		rhashtable_destroy(&ppe->flow_table);
++		return ERR_PTR(-ENOMEM);
++	}
++	memset(ppe->foe_table, 0, table_size);
++
++	en75_ppe_hw_start(ppe);
++	ppe->enabled = true;
++
++	ppe->debugfs_dir = debugfs_create_dir("econet_eth_ppe", NULL);
++	if (!IS_ERR_OR_NULL(ppe->debugfs_dir)) {
++		debugfs_create_file("regs", 0444, ppe->debugfs_dir, ppe,
++				    &en75_ppe_regs_fops);
++		debugfs_create_file("stats", 0444, ppe->debugfs_dir, ppe,
++				    &en75_ppe_stats_fops);
++		debugfs_create_file("entries", 0444, ppe->debugfs_dir, ppe,
++				    &en75_ppe_entries_fops);
++	}
++
++	dev_info(dev, "EN751221 PPE aktif: %u FOE girisi (%zu KB @ %pad, wan_dp=%u, bind_rate=%u)\n",
++		 EN75_PPE_ENTRIES, table_size / 1024, &ppe->foe_phys,
++		 ppe_wan_dp, ppe_bind_rate);
++
++	return ppe;
++}
++
++static void en75_flow_free_cb(void *ptr, void *arg)
++{
++	kfree(ptr);
++}
++
++void en75_ppe_deinit(struct en75_ppe *ppe)
++{
++	size_t table_size = EN75_PPE_ENTRIES * sizeof(struct en75_foe_entry);
++
++	if (!ppe)
++		return;
++
++	ppe->enabled = false;
++	debugfs_remove_recursive(ppe->debugfs_dir);
++	en75_ppe_hw_stop(ppe);
++
++	if (ppe->foe_table)
++		dma_free_coherent(ppe->dev, table_size, ppe->foe_table,
++				  ppe->foe_phys);
++
++	rhashtable_free_and_destroy(&ppe->flow_table, en75_flow_free_cb, NULL);
++}
+diff -Naur a/econet_ppe.h b/econet_ppe.h
+--- a/econet_ppe.h	1970-01-01 02:00:00.000000000 +0200
++++ b/econet_ppe.h	2026-12-09 09:14:07.013639040 +0300
+@@ -0,0 +1,275 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * EcoNet EN751221 (Big-Endian MIPS) Hardware PPE / Flow Offload Header
++ *
++ * Register haritası ve 80 baytlık Big-Endian FOE giriş düzeni,
++ * TP-Link VC220-G3u v2 stok hw_nat.ko ve fe_core.ko analizinden doğrulanmıştır.
++ */
++#ifndef ECONET_PPE_H
++#define ECONET_PPE_H
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/build_bug.h>
++#include <linux/debugfs.h>
++#include <linux/etherdevice.h>
++#include <linux/netdevice.h>
++#include <linux/rhashtable.h>
++#include <linux/skbuff.h>
++#include <linux/types.h>
++#include <net/pkt_cls.h>
++
++#include "qdma_desc.h"
++
++/* FOE tablo boyutu: 4096 giriş x 80 B = 320 KB (128 MB RAM için ideal) */
++#define EN75_PPE_ENTRIES_SHIFT		2 /* 0=1K, 1=2K, 2=4K, 3=8K, 4=16K */
++#define EN75_PPE_ENTRIES		(1024 << EN75_PPE_ENTRIES_SHIFT)
++#define EN75_PPE_HASH_MASK		(EN75_PPE_ENTRIES - 1)
++#define EN75_PPE_SW_BUCKETS		1024
++#define EN75_PPE_SW_BUCKET_MASK		(EN75_PPE_SW_BUCKETS - 1)
++
++/* FE zaman damgası register'ı (fe_base = 0x1fb50000) */
++#define EN75_FE_TIMESTAMP		0x010
++
++/* PPE register ofsetleri (ppe_base = 0x1fb50c00 -> +0x200 = 0x1fb50e00) */
++#define EN75_PPE_GLO_CFG		0x200
++#define EN75_PPE_GLO_CFG_EN		BIT(0)
++#define EN75_PPE_GLO_CFG_TSID_EN	BIT(1)
++#define EN75_PPE_GLO_CFG_IP4_L4_CS_DROP	BIT(2)
++#define EN75_PPE_GLO_CFG_IP4_CS_DROP	BIT(3)
++#define EN75_PPE_GLO_CFG_TTL0_DROP	BIT(4)
++#define EN75_PPE_GLO_CFG_BSWAP		BIT(5)
++#define EN75_PPE_GLO_CFG_PSE_HASH_OFS	BIT(6)
++#define EN75_PPE_GLO_CFG_MCAST_TB_EN	BIT(7)
++#define EN75_PPE_GLO_CFG_FLOW_DROP_KA	BIT(8)
++#define EN75_PPE_GLO_CFG_FLOW_DROP_UPD	BIT(9)
++#define EN75_PPE_GLO_CFG_BUSY		BIT(31)
++
++#define EN75_PPE_FLOW_CFG		0x204
++#define EN75_PPE_FLOW_IP4_TCP_FRAG	BIT(6)
++#define EN75_PPE_FLOW_IP4_UDP_FRAG	BIT(7)
++#define EN75_PPE_FLOW_IP6_3T_ROUTE	BIT(8)
++#define EN75_PPE_FLOW_IP6_5T_ROUTE	BIT(9)
++#define EN75_PPE_FLOW_IP6_6RD		BIT(10)
++#define EN75_PPE_FLOW_IP4_NAT		BIT(12)
++#define EN75_PPE_FLOW_IP4_NAPT		BIT(13)
++#define EN75_PPE_FLOW_IP4_DSLITE	BIT(14)
++#define EN75_PPE_FLOW_L2_BRIDGE		BIT(15)
++#define EN75_PPE_FLOW_IP_PROTO_BL	BIT(16)
++#define EN75_PPE_FLOW_IP4_NAT_FRAG	BIT(17)
++#define EN75_PPE_FLOW_HASH_FL		BIT(18)
++
++#define EN75_PPE_IP_PROT_CHK		0x208
++#define EN75_PPE_IP_PROT_0		0x20c
++#define EN75_PPE_IP_PROT_1		0x210
++#define EN75_PPE_IP_PROT_2		0x214
++#define EN75_PPE_IP_PROT_3		0x218
++
++#define EN75_PPE_TB_CFG			0x21c
++#define EN75_PPE_TB_CFG_ENTRY_NUM	GENMASK(2, 0)
++#define EN75_PPE_TB_CFG_ENTRY_80B	BIT(3)
++#define EN75_PPE_TB_CFG_SEARCH_MISS	GENMASK(5, 4)
++#define EN75_PPE_TB_CFG_AGE_PREBIND	BIT(6)
++#define EN75_PPE_TB_CFG_AGE_NON_L4	BIT(7)
++#define EN75_PPE_TB_CFG_AGE_UNBIND	BIT(8)
++#define EN75_PPE_TB_CFG_AGE_TCP		BIT(9)
++#define EN75_PPE_TB_CFG_AGE_UDP		BIT(10)
++#define EN75_PPE_TB_CFG_AGE_TCP_FIN	BIT(11)
++#define EN75_PPE_TB_CFG_KEEPALIVE	GENMASK(13, 12)
++#define EN75_PPE_TB_CFG_HASH_MODE	GENMASK(15, 14)
++#define EN75_PPE_TB_CFG_ENTRY_32B	BIT(16)
++
++#define EN75_PPE_TB_BASE		0x220
++#define EN75_PPE_TB_USED		0x224
++#define EN75_PPE_BNDR			0x228
++#define EN75_PPE_BIND_LMT_0		0x22c
++#define EN75_PPE_BIND_LMT_1		0x230
++#define EN75_PPE_KA			0x234
++#define EN75_PPE_UNB_AGE		0x238
++#define EN75_PPE_BND_AGE_0		0x23c
++#define EN75_PPE_BND_AGE_1		0x240
++#define EN75_PPE_HASH_SEED		0x244
++#define EN75_PPE_DFP_CPORT		0x248
++#define EN75_PPE_MCAST_PPSE		0x284
++
++#define EN75_PPE_MTU_DRP		0x308
++#define EN75_PPE_MTU_VLYR_0		0x30c
++#define EN75_PPE_MTU_VLYR_1		0x310
++#define EN75_PPE_MTU_VLYR_2		0x314
++#define EN75_PPE_VLAN_TPID		0x318
++
++/* EN751221 önbellek (Cache) register'ları */
++#define EN75_PPE_CAH_CMD		0x320
++#define EN75_PPE_CAH_CMD_REQ		BIT(8)
++#define EN75_PPE_CAH_CMD_CLEAR_ALL	0x4100U
++#define EN75_PPE_CAH_TAG_SRH		0x324
++#define EN75_PPE_CAH_LINE_RW		0x328
++#define EN75_PPE_CAH_WDATA		0x32c
++#define EN75_PPE_CAH_RDATA		0x330
++#define EN75_PPE_CAH_CTRL_751221	0x334
++#define EN75_PPE_CAH_CTRL_EN		BIT(0)
++#define EN75_PPE_CAH_CTRL_INIT_VAL	0x00000033U
++#define EN75_PPE_CRSN_MASK		0x380
++
++/* CPU Reason (CRSN) kodları (PpeRxHandler ile doğrulanmıştır) */
++#define EN75_PPE_CRSN_HIT_UNBIND		0x0e
++#define EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH	0x0f
++#define EN75_PPE_CRSN_HIT_BIND_KA_NEW_HDR	0x13
++#define EN75_PPE_CRSN_HIT_BIND_KA_ORIG		0x14
++#define EN75_PPE_CRSN_HIT_BIND_FORCE_CPU	0x18
++
++/* FOE info_blk1 (ib1) bit alanları - EN751221 PpeSetEntryBind ile doğrulanmıştır */
++#define EN75_FOE_IB1_UNBIND_TS		GENMASK(7, 0)
++#define EN75_FOE_IB1_UNBIND_PKTS	GENMASK(23, 8)
++#define EN75_FOE_IB1_UNBIND_PREBIND	BIT(24)
++
++#define EN75_FOE_IB1_BIND_TS		GENMASK(14, 0)
++#define EN75_FOE_IB1_BIND_PSN		BIT(15)
++#define EN75_FOE_IB1_BIND_VLAN_LAYER	GENMASK(18, 16)
++#define EN75_FOE_IB1_BIND_PPPOE		BIT(19)
++#define EN75_FOE_IB1_BIND_VPM		GENMASK(21, 20)
++#define EN75_FOE_IB1_BIND_TTL		BIT(22)
++#define EN75_FOE_IB1_BIND_KEEP_DSCP	BIT(23)
++#define EN75_FOE_IB1_BIND_KA		BIT(24)
++#define EN75_FOE_IB1_PKT_TYPE		GENMASK(27, 25)
++#define EN75_FOE_IB1_STATE		GENMASK(29, 28)
++#define EN75_FOE_IB1_UDP		BIT(30)
++#define EN75_FOE_IB1_STATIC		BIT(31)
++
++/* VPM (VLAN TPID modu) değerleri */
++#define EN75_FOE_VPM_NONE		0 /* Tag yok veya Special Tag */
++#define EN75_FOE_VPM_8100		1 /* 0x8100 (802.1Q) */
++#define EN75_FOE_VPM_88A8		2 /* 0x88a8 (802.1ad) */
++#define EN75_FOE_VPM_CUSTOM		3 /* PPE_VLAN_TPID */
++
++enum en75_foe_state {
++	EN75_FOE_STATE_INVALID	= 0,
++	EN75_FOE_STATE_UNBIND	= 1,
++	EN75_FOE_STATE_BIND	= 2,
++	EN75_FOE_STATE_FIN	= 3,
++};
++
++enum en75_foe_pkt_type {
++	EN75_FOE_PKT_IPV4_HNAPT		= 0,
++	EN75_FOE_PKT_IPV4_HNAT		= 1,
++	EN75_FOE_PKT_L2_BRIDGE		= 2,
++	EN75_FOE_PKT_IPV4_DSLITE	= 3,
++	EN75_FOE_PKT_IPV6_3T_ROUTE	= 4,
++	EN75_FOE_PKT_IPV6_5T_ROUTE	= 5,
++	EN75_FOE_PKT_IPV6_6RD		= 7,
++};
++
++/* FOE info_blk2 (ib2) bit alanları - PpeSetInfoBlk2 & PpeSetPortInfo */
++#define EN75_FOE_IB2_QID		GENMASK(3, 0)
++#define EN75_FOE_IB2_FQOS		BIT(4)
++#define EN75_FOE_IB2_DP			GENMASK(7, 5)
++#define EN75_FOE_IB2_MCAST		BIT(8)
++#define EN75_FOE_IB2_ACNT_GRP		GENMASK(17, 12)
++#define EN75_FOE_IB2_METER_GRP		GENMASK(23, 18)
++#define EN75_FOE_IB2_DSCP		GENMASK(31, 24)
++
++/* Big-Endian 20 baytlık L2 yeniden yazım bloğu */
++struct en75_foe_l2_info {
++	u16 etype;		/* +0x00: 0x8100/0x88a8 veya Special Tag */
++	u16 vlan1;		/* +0x02: dış VLAN ID (TCI) */
++	u8 dmac[ETH_ALEN];	/* +0x04: hedef MAC (doğrudan ağ bayt sırası) */
++	u16 vlan2;		/* +0x0a: iç VLAN ID */
++	u8 smac[ETH_ALEN];	/* +0x0c: kaynak MAC (doğrudan ağ bayt sırası) */
++	u16 pppoe_id;		/* +0x12: PPPoE oturum kimliği */
++};
++
++struct en75_ipv4_tuple {
++	u32 sip;
++	u32 dip;
++	u16 sport;
++	u16 dport;
++};
++
++struct en75_foe_ipv4 {
++	struct en75_ipv4_tuple orig;	/* +0x04..+0x0f */
++	u32 ib2;			/* +0x10..+0x13 */
++	struct en75_ipv4_tuple new_t;	/* +0x14..+0x1f */
++	u8 resv[12];			/* +0x20..+0x2b (kanal/qos/rsv) */
++	struct en75_foe_l2_info l2;	/* +0x2c..+0x3f */
++	u8 pad[16];			/* +0x40..+0x4f (80 B hizalama) */
++};
++
++struct en75_foe_ipv6 {
++	u32 sip[4];			/* +0x04..+0x13 */
++	u32 dip[4];			/* +0x14..+0x23 */
++	u16 sport;			/* +0x24..+0x25 */
++	u16 dport;			/* +0x26..+0x27 */
++	u8 resv[16];			/* +0x28..+0x37 */
++	u32 ib2;			/* +0x38..+0x3b */
++	struct en75_foe_l2_info l2;	/* +0x3c..+0x4f */
++};
++
++struct en75_foe_entry {
++	u32 ib1;
++	union {
++		struct en75_foe_ipv4 ipv4;
++		struct en75_foe_ipv6 ipv6;
++		u32 raw[19];
++	};
++};
++
++/* Derleme zamanında stok hw_nat.ko ofset doğrulamaları */
++static_assert(sizeof(struct en75_foe_entry) == 80);
++static_assert(offsetof(struct en75_foe_entry, ipv4.orig.sport) == 12);
++static_assert(offsetof(struct en75_foe_entry, ipv4.orig.dport) == 14);
++static_assert(offsetof(struct en75_foe_entry, ipv4.ib2) == 16);
++static_assert(offsetof(struct en75_foe_entry, ipv4.new_t.sip) == 20);
++static_assert(offsetof(struct en75_foe_entry, ipv4.new_t.sport) == 28);
++static_assert(offsetof(struct en75_foe_entry, ipv4.l2.etype) == 44);
++static_assert(offsetof(struct en75_foe_entry, ipv4.l2.vlan1) == 46);
++static_assert(offsetof(struct en75_foe_entry, ipv4.l2.dmac) == 48);
++static_assert(offsetof(struct en75_foe_entry, ipv4.l2.vlan2) == 54);
++static_assert(offsetof(struct en75_foe_entry, ipv4.l2.smac) == 56);
++static_assert(offsetof(struct en75_foe_entry, ipv4.l2.pppoe_id) == 62);
++static_assert(offsetof(struct en75_foe_entry, ipv6.ib2) == 56);
++static_assert(offsetof(struct en75_foe_entry, ipv6.l2.etype) == 60);
++static_assert(offsetof(struct en75_foe_entry, ipv6.l2.dmac) == 64);
++static_assert(offsetof(struct en75_foe_entry, ipv6.l2.smac) == 72);
++static_assert(offsetof(struct en75_foe_entry, ipv6.l2.pppoe_id) == 78);
++
++struct en75_ppe_stats {
++	u64 rx_unbind_rate;
++	u64 bind_ok;
++	u64 bind_miss;
++	u64 flow_add;
++	u64 flow_del;
++	u64 cache_flush;
++};
++
++struct en75_ppe {
++	struct device *dev;
++	void __iomem *fe_base;
++	void __iomem *ppe_base;
++	struct net_device **ports;
++
++	struct en75_foe_entry *foe_table;
++	dma_addr_t foe_phys;
++
++	struct rhashtable flow_table;
++	struct hlist_head sw_buckets[EN75_PPE_SW_BUCKETS];
++
++	spinlock_t lock;
++	struct mutex tc_lock;
++
++	struct dentry *debugfs_dir;
++	struct en75_ppe_stats stats;
++	bool enabled;
++};
++
++bool en75_ppe_is_enabled(void);
++struct en75_ppe *en75_ppe_init(struct device *dev,
++			       void __iomem *fe_base,
++			       void __iomem *ppe_base,
++			       struct net_device **ports);
++void en75_ppe_deinit(struct en75_ppe *ppe);
++void en75_ppe_check_skb(struct en75_ppe *ppe, struct sk_buff *skb,
++			u16 ppe_entry, u8 crsn);
++int en75_ppe_setup_tc(struct en75_ppe *ppe, struct net_device *dev,
++		      enum tc_setup_type type, void *type_data);
++
++#endif /* ECONET_PPE_H */
+diff -Naur a/econet_qdma.c b/econet_qdma.c
+--- a/econet_qdma.c	2026-12-09 09:14:19.953636593 +0300
++++ b/econet_qdma.c	2026-12-09 09:14:07.013639040 +0300
+@@ -19,6 +19,7 @@
+ #include "qdma_desc.h"
+ #include "qdma_regs.h"
+ #include "econet_eth.h"
++#include "econet_ppe.h"
+ 
+ /* The non-dma part of RX packet descriptor */
+ struct en75_q_rx_ent {
+@@ -198,6 +199,14 @@
+ 	skb_mark_for_recycle(skb);
+ 	skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 
++	if (unlikely(q->qdma->eth->ppe)) {
++		u8 crsn = get_erx_crsn(&erx);
++
++		if (unlikely(crsn == EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH))
++			en75_ppe_check_skb(q->qdma->eth->ppe, skb,
++					   get_erx_ppe_entry(&erx), crsn);
++	}
++
+ 	sport = get_erx_sport(&erx);
+ 	if (unlikely(en75_rx_before_recv(q->qdma->eth, skb, sport)))
+ 		dev_kfree_skb(skb);

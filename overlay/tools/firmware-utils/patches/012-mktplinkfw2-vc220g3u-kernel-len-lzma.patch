@@ -1,0 +1,157 @@
+From: VC220-G3u bring-up <noreply@localhost>
+Subject: [PATCH] mktplinkfw2: vc220g3u: exact kernel_len and total fw_length
+
+Two header fields were wrong for this board, both measured against the
+on-device NAND dump (tclinux partition at 0x1e0000, captured with OOB).
+
+kernel_len: the stock bootloader reads exactly kernel_len bytes from
+flash and hands them to its LZMA decoder, so the field has to hold the
+length of the LZMA-ALONE stream itself, not the padded kernel partition
+size.  Stock dump: kernel_len=0x15774c and the stream at 0x1e0200
+consumes exactly 0x15774c bytes (eof, no unused input).
+
+fw_length: the field is the TOTAL image length including the 0x200-byte
+header, and it is the upper bound of the range covered by the image CRC
+at 0x98.  Stock dump: fw_length=0x1220000 and
+~crc32(dump[0x200 .. fw_length]) is 0xca7344ff, exactly the stored
+crc_98; the flash past 0x1e0000+0x1220000 reads back 0xff, so the image
+really ends there.  With the flash partition size in this field the CRC
+range is wrong and the CRC can never validate.
+---
+--- a/src/mktplinkfw2.c
++++ b/src/mktplinkfw2.c
+@@ -24,10 +24,59 @@
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
+ 
++#include <lzma.h>
++
+ #include "md5.h"
+ #include "mktplinkfw-lib.h"
+ #include "cyg_crc.h"
+ 
++/*
++ * Length of the LZMA-ALONE stream at the start of buf, i.e. how many
++ * input bytes the decompressor actually consumes before it reaches the
++ * end-of-stream marker.  Trailing padding is NOT counted.
++ *
++ * The stock bootloader reads exactly kernel_len bytes off the flash and
++ * feeds them to its LZMA decoder, so kernel_len must be this value and
++ * not the padded slice length.  Verified against the public stock image:
++ * header at 0x20200 carries kernel_len=0x15d6ec and the stream there
++ * consumes exactly 0x15d6ec bytes.
++ *
++ * Returns 0 if the buffer does not start with a well-formed stream.
++ */
++static uint32_t lzma_stream_size(const void *buf, uint32_t len)
++{
++	lzma_stream strm = LZMA_STREAM_INIT;
++	lzma_ret ret;
++	uint8_t outbuf[64 * 1024];
++	uint32_t consumed = 0;
++
++	ret = lzma_alone_decoder(&strm, 64 * 1024 * 1024);
++	if (ret != LZMA_OK)
++		return 0;
++
++	strm.next_in = buf;
++	strm.avail_in = len;
++
++	for (;;) {
++		strm.next_out = outbuf;
++		strm.avail_out = sizeof(outbuf);
++		ret = lzma_code(&strm, LZMA_FINISH);
++		if (ret == LZMA_STREAM_END) {
++			consumed = (uint32_t)strm.total_in;
++			break;
++		}
++		if (ret != LZMA_OK)
++			break;
++		/* no progress and no input left: stream is truncated */
++		if (strm.avail_in == 0 && strm.avail_out == sizeof(outbuf))
++			break;
++	}
++
++	lzma_end(&strm);
++
++	return consumed;
++}
++
+ struct fw_header {
+ 	uint32_t	version;			/* 0x00: header version */
+ 	char		fw_version[48];			/* 0x04: fw version string */
+@@ -422,7 +471,25 @@
+ 
+ 	hdr->kernel_la = htonl(kernel_la);
+ 	hdr->kernel_ep = htonl(kernel_ep);
+-	hdr->fw_length = htonl(layout->fw_max_len + offset);
++	if (board->flags & FLAG_ROOTFS_CRC_IN_HDR) {
++		/*
++		 * fw_length is the TOTAL length of the image, header
++		 * included, and is the upper bound of the range the image
++		 * CRC at 0x98 covers.
++		 *
++		 * Measured on the device NAND dump (tclinux at 0x1e0000):
++		 * the stock header there carries fw_length = 0x1220000 and
++		 *     ~crc32(dump[0x200 .. fw_length]) == 0xca7344ff
++		 * which is exactly the stored crc_98.  The region past
++		 * 0x1e0000 + 0x1220000 reads back as 0xff, i.e. the image
++		 * really does end there.  With the flash partition size in
++		 * this field the covered range is wrong and the CRC could
++		 * never validate.
++		 */
++		hdr->fw_length = htonl(len);
++	} else {
++		hdr->fw_length = htonl(layout->fw_max_len + offset);
++	}
+ 	hdr->kernel_ofs = htonl(sizeof(struct fw_header) + offset);
+ 	hdr->kernel_len = htonl(kernel_len);
+ 	if (!combined) {
+@@ -449,6 +516,28 @@
+ 		}
+ 		hdr->rootfs_ofs = htonl(fs_ofs);
+ 		hdr->rootfs_len = htonl(len - fs_ofs);
++
++		/*
++		 * kernel_len must be the LZMA stream length, not the padded
++		 * kernel partition size.  The stock bootloader reads exactly
++		 * kernel_len bytes from flash and hands them to its LZMA
++		 * decoder; feeding it the padding as well is harmless for
++		 * liblzma but the stock decoder stops at the declared end,
++		 * so the value has to be exact.
++		 */
++		{
++			uint32_t stream = lzma_stream_size(buf + sizeof(struct fw_header),
++							   len - sizeof(struct fw_header));
++
++			if (stream > 0 && stream <= (uint32_t)(len - sizeof(struct fw_header))) {
++				hdr->kernel_len = htonl(stream);
++				DBG("kernel_len = %u (LZMA stream), padded slice was %u",
++				    stream, kernel_len);
++			} else {
++				ERR("could not measure LZMA stream, keeping padded kernel_len %u",
++				    kernel_len);
++			}
++		}
+ 	}
+ 
+ 	hdr->unk2 = htonl(0);
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -4,6 +4,7 @@
+ INCLUDE(GNUInstallDirs)
+ INCLUDE(FindZLIB)
+ INCLUDE(FindOpenSSL)
++INCLUDE(FindLibLZMA)
+ 
+ IF(NOT ZLIB_FOUND)
+   MESSAGE(FATAL_ERROR "Unable to find zlib library.")
+@@ -86,7 +87,7 @@
+ FW_UTIL(mksercommfw "" "" "")
+ FW_UTIL(mktitanimg "" "" "")
+ FW_UTIL(mktplinkfw "src/mktplinkfw-lib.c;src/md5.c" -fgnu89-inline "")
+-FW_UTIL(mktplinkfw2 "src/mktplinkfw-lib.c;src/md5.c;src/cyg_crc32.c" -fgnu89-inline "")
++FW_UTIL(mktplinkfw2 "src/mktplinkfw-lib.c;src/md5.c;src/cyg_crc32.c" -fgnu89-inline "${LIBLZMA_LIBRARIES}")
+ FW_UTIL(mkwrggimg src/md5.c "" "")
+ FW_UTIL(mkwrgimg src/md5.c "" "")
+ FW_UTIL(mkzcfw src/cyg_crc32.c "" "")

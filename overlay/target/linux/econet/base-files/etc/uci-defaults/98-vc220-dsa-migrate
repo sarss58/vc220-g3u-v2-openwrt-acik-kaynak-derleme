@@ -1,0 +1,32 @@
+#!/bin/sh
+# DSA gecisinde mevcut /overlay icindeki br-lan 'eth0' portunu
+# yeni lan1/lan2/lan3/wan DSA portlarina otomatik tasir.
+
+[ -d /sys/class/net/lan1 ] || exit 0
+
+CHANGED=0
+IDX=0
+while uci -q get network.@device[$IDX] >/dev/null 2>&1; do
+	NAME="$(uci -q get network.@device[$IDX].name)"
+	if [ "$NAME" = "br-lan" ]; then
+		PORTS="$(uci -q get network.@device[$IDX].ports)"
+		case " $PORTS " in
+		*" eth0 "*)
+			uci -q delete network.@device[$IDX].ports
+			for P in lan1 lan2 lan3 wan; do
+				[ -d "/sys/class/net/$P" ] && uci add_list network.@device[$IDX].ports="$P"
+			done
+			CHANGED=1
+			;;
+		esac
+	fi
+	IDX=$((IDX + 1))
+done
+
+if [ "$CHANGED" = "1" ]; then
+	uci commit network
+	rm -f /etc/board.json
+	[ -x /bin/board_detect ] && /bin/board_detect >/dev/null 2>&1 || true
+fi
+
+exit 0

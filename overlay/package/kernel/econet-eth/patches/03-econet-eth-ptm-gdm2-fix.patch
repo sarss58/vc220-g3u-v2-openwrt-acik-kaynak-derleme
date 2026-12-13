@@ -1,0 +1,153 @@
+diff -Naur econet-eth-2026.01.27~1db74f83_base/econet_port.c econet-eth-2026.01.27~1db74f83_new/econet_port.c
+--- a/econet_port.c
++++ b/econet_port.c
+@@ -137,15 +137,22 @@
+ 				  port->fport == ETX_FPORT_GDM2 ?
+ 				  ETX_FPORT_QDMA1_CPU : ETX_FPORT_QDMA0_CPU);
+ 
++	/* Stok fe_core.ko init_module: CDMA1/CDMA2 CRSN_QSEL0 (0x1fb50410 / 0x1fb51410) */
++	en75_wreg((en75_rreg(&port->regs->cpu_reason_priority_lo) & 0x3fffffffU) |
++		  0x80000000U,
++		  &port->regs->cpu_reason_priority_lo);
++
+ 	if (port->fport == ETX_FPORT_GDM2) {
+-		/* VC220-G3u v2 PTM -> GDM2 (fe_core.ko): VLAN tag kapalı, CRC strip, kanal 0..7 açık */
++		/* VC220-G3u v2 PTM -> GDM2 (fe_core.ko + mt7510ptm.ko):
++		 * VLAN tag kapalı, CRC strip, CDMA2 kanal 0..7 + GDM2 TX/RX tam olarak 0x000000ff */
+ 		void __iomem *gdm2 = (void __iomem *)port->regs;
+ 		struct fwd_cfg fc = en75_rreg(&port->regs->fwd_cfg);
+ 
+ 		writel(readl(gdm2 + 0x000) & ~0x2U, gdm2 + 0x000);
+ 		en75_wreg(en75_rreg(&port->regs->channels_enabled) | 0xffU,
+ 			  &port->regs->channels_enabled);
+-		writel(readl(gdm2 + 0x124) | 0xffU, gdm2 + 0x124);
++		en75_wreg(0x000000ffU, &port->regs->enabled_tx_channels);
++		en75_wreg(0x000000ffU, &port->regs->enabled_rx_channels);
+ 		fc.word |= 0x10000U;
+ 		en75_wreg(fc, &port->regs->fwd_cfg);
+ 	}
+@@ -171,7 +178,10 @@
+ 	guard(spinlock)(&port->reg_lock);
+ 	rlt = en75_rreg(&port->regs->rx_len_threshold);
+ 	set_gdm_len_th_runt_len(&rlt, 60);
+-	set_gdm_len_th_oversize_len(&rlt, ETH_HLEN + dev->mtu + ETH_FCS_LEN);
++	set_gdm_len_th_oversize_len(&rlt,
++		port->fport == ETX_FPORT_GDM2 ?
++		max_t(u32, ETH_HLEN + dev->mtu + ETH_FCS_LEN, 1600U) :
++		(ETH_HLEN + dev->mtu + ETH_FCS_LEN));
+ 	en75_wreg(rlt, &port->regs->rx_len_threshold);
+ 
+ 	return en75_qdma_use(port->qdma);
+@@ -193,7 +203,10 @@
+ 
+ 	guard(spinlock)(&port->reg_lock);
+ 	rlt = en75_rreg(&port->regs->rx_len_threshold);
+-	set_gdm_len_th_oversize_len(&rlt, ETH_HLEN + mtu + ETH_FCS_LEN);
++	set_gdm_len_th_oversize_len(&rlt,
++		port->fport == ETX_FPORT_GDM2 ?
++		max_t(u32, ETH_HLEN + mtu + ETH_FCS_LEN, 1600U) :
++		(ETH_HLEN + mtu + ETH_FCS_LEN));
+ 	en75_wreg(rlt, &port->regs->rx_len_threshold);
+ 
+ 	WRITE_ONCE(dev->mtu, mtu);
+@@ -204,13 +217,19 @@
+ static netdev_tx_t en75_dev_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	struct en75_gdm_port *port = netdev_priv(dev);
+-	int qid, ret = 0, len = skb->len;
++	int qid, ret = 0, len;
+ 	struct netdev_queue *txq;
+ 	union desc_msg msg = {0};
+ 
+ 	qid = skb_get_queue_mapping(skb);
+-	set_etx_channel(&msg.etx, qid / EN75_NUM_QUEUES);
+-	set_etx_queue(&msg.etx, qid % EN75_NUM_QUEUES);
++	if (port->fport == ETX_FPORT_GDM2) {
++		/* Stok mt7510_ptm_tx: bearer 0 -> channel 0, queue 0..7 */
++		set_etx_channel(&msg.etx, 0);
++		set_etx_queue(&msg.etx, qid % EN75_NUM_QUEUES);
++	} else {
++		set_etx_channel(&msg.etx, qid / EN75_NUM_QUEUES);
++		set_etx_queue(&msg.etx, qid % EN75_NUM_QUEUES);
++	}
+ 	set_etx_fport(&msg.etx, port->fport);
+ 
+ 	txq = netdev_get_tx_queue(dev, qid);
+@@ -220,12 +239,23 @@
+ 	if (skb_linearize(skb))
+ 		goto error;
+ 
++	/* Upstream f756396 + mt7510_ptm_tx: < 60 B çerçeveleri doldur (36 B VLAN35 PPPoE PADI) */
++	if (eth_skb_pad(skb)) {
++		dev->stats.tx_dropped++;
++		return NETDEV_TX_OK;
++	}
++	len = skb->len;
++
+ 	netdev_tx_sent_queue(txq, len);
+ 
+ 	ret = en75_qdma_xmit(port->qdma, skb, &msg, 0);
+ 
+ 	if (ret < 0) {
+ 		netdev_tx_completed_queue(txq, 1, len);
++		if (ret == -EBUSY) {
++			netif_tx_stop_queue(txq);
++			return NETDEV_TX_BUSY;
++		}
+ 		goto error;
+ 	}
+ 
+@@ -238,11 +268,6 @@
+ 	dev_kfree_skb_any(skb);
+ 	dev->stats.tx_dropped++;
+ 
+-	if (ret == -EBUSY) {
+-		netif_tx_stop_queue(txq);
+-		return NETDEV_TX_BUSY;
+-	}
+-
+ 	return NETDEV_TX_OK;
+ }
+ 
+diff -Naur econet-eth-2026.01.27~1db74f83_base/econet_qdma.c econet-eth-2026.01.27~1db74f83_new/econet_qdma.c
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -527,6 +527,8 @@
+ 
+ 		e = &q->entry[index];
+ 		skb = e->skb;
++		if (WARN_ON_ONCE(!skb || !skb->dev))
++			continue;
+ 
+ 		dma_unmap_single(qdma->dev, e->dma_addr, e->dma_len,
+ 				 DMA_TO_DEVICE);
+@@ -999,6 +1001,16 @@
+ 	en75_wreg(0xffff00ffU, &qdma->regs->tx_per_ch_dthr);
+ 	en75_wreg(0xffff00ffU, &qdma->regs->tx_per_q_dthr);
+ 
++	if (qdma->id == 1) {
++		/* Stok qdma_wan.ko::qdma_dev_init + mt7510ptm.ko::qdma_set_txbuf_threshold(1,0x20,0x20):
++		 * QDMA1_CSR_WRR_MODE (0x5080) ve QDMA1_CSR_PSE_BUF_USAGE_CFG (0x5090 = 0xa0200020) */
++		struct wrr_mode wm = en75_rreg(&qdma->regs->wrr_mode);
++
++		wm.word |= 0x80000008U;
++		en75_wreg(wm, &qdma->regs->wrr_mode);
++		en75_wreg(0xa0200020U, &qdma->regs->buf_usage_cfg);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1173,6 +1185,12 @@
+ 
+ 			dma_unmap_single(qdma->dev, e->dma_addr, e->dma_len,
+ 					DMA_TO_DEVICE);
++			if (e->skb && e->skb->dev) {
++				struct netdev_queue *txq =
++					netdev_get_tx_queue(e->skb->dev,
++							    skb_get_queue_mapping(e->skb));
++				netdev_tx_completed_queue(txq, 1, e->skb->len);
++			}
+ 			dev_kfree_skb_any(e->skb);
+ 			memset(e, 0, sizeof(*e));
+ 

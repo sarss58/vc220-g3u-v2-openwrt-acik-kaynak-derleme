@@ -1,0 +1,23 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: mt7615: honor led-active-low in MT7663 LED path
+
+In OpenWrt's MT7663 LED workqueue path inside mt7615_led_set_config(),
+mphy->leds.al (led-active-low from DT) is ignored. Invert the led_on
+state when mphy->leds.al is set so active-low 5 GHz LEDs (such as
+TP-Link VC220-G3u v2) turn ON for brightness=255 and OFF for brightness=0.
+
+--- a/mt7615/init.c
++++ b/mt7615/init.c
+@@ -508,8 +508,11 @@ mt7615_led_set_config(struct led_classde
+ 
+ 	if (is_mt7663(&dev->mt76)) {
+ 		struct mt7615_phy *phy = mphy->priv;
++		int on = delay_on ? 1 : 0;
+ 
+-		atomic_set(&phy->led_on, delay_on ? 1 : 0);
++		if (mphy->leds.al)
++			on = !on;
++		atomic_set(&phy->led_on, on);
+ 		schedule_work(&phy->led_work);
+ 		return;
+ 	}

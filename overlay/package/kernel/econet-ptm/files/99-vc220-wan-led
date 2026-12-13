@@ -1,0 +1,21 @@
+#!/bin/sh
+# VC220-G3u v2 WAN PPPoE durumuna göre kırmızı internet LED'ini kontrol eder
+
+RED_LED="/sys/class/leds/red:internet/brightness"
+[ -w "$RED_LED" ] || exit 0
+
+if [ "$(uci -q get network.wan.auto)" = "0" ]; then
+	echo 0 > "$RED_LED"
+	exit 0
+fi
+
+[ "$INTERFACE" = "wan" ] || exit 0
+
+case "$ACTION" in
+	ifup)
+		echo 0 > "$RED_LED"
+		;;
+	ifdown)
+		echo 1 > "$RED_LED"
+		;;
+esac

@@ -1,0 +1,22 @@
+# Satır sonu uyumsuzluklarını (Windows CRLF vs WSL/Linux LF) önlemek için zorunlu LF
+* text=auto
+
+*.sh text eol=lf
+*.patch text eol=lf
+*.diff text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.dts text eol=lf
+*.dtsi text eol=lf
+*.mk text eol=lf
+*.uc text eol=lf
+*.conf text eol=lf
+*.diffconfig text eol=lf
+*.txt text eol=lf
+*.pinned text eol=lf
+Makefile text eol=lf
+Kbuild text eol=lf
+config-6.18 text eol=lf
+overlay/target/linux/econet/base-files/** text eol=lf
+overlay/package/kernel/econet-ptm/files/** text eol=lf
+*.ko binary

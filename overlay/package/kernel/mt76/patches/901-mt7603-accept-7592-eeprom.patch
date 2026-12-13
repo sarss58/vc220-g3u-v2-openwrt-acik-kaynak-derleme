@@ -1,0 +1,19 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: mt7603: accept 0x7592 EEPROM chip ID
+
+EcoNet EN751221 boards such as TP-Link VC220-G3u v2 store 0x7592
+(MT7592) as the chip ID at offset 0x0 of the 2.4 GHz radio calibration
+partition. mt7603_check_eeprom() only checks 0x7628/0x7603/0x7600,
+causing valid flash calibration data to be discarded and overwritten
+with nearly blank OTP (0xff). Accept 0x7592 as valid EEPROM header.
+
+--- a/mt7603/eeprom.c
++++ b/mt7603/eeprom.c
+@@ -139,6 +139,7 @@ static int mt7603_check_eeprom(struct mt
+ 	u16 val = get_unaligned_le16(dev->eeprom.data);
+ 
+ 	switch (val) {
++	case 0x7592:
+ 	case 0x7628:
+ 	case 0x7603:
+ 	case 0x7600:

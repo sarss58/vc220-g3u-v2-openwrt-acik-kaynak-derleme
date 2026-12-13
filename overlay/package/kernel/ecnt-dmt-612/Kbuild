@@ -1,0 +1,2 @@
+obj-m += ecnt_dmt_612.o
+ecnt_dmt_612-y := ecnt_dmt_wrapper.o tc3162_dmt_relinked.o

@@ -1,0 +1,14 @@
+# Çalışma dizini, derleme çıktıları ve geçici dosyalar
+openwrt/
+cikti/
+build_out/
+dl/
+*.log
+*.bin
+*.img
+yedek*/
+conf*.bin
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db

@@ -1,0 +1,40 @@
+From: VC220-G3u V2 OpenWrt port
+Subject: mktplinkfw2: add vc220g3u flash layout
+
+The TP-Link VC220-G3u v2 uses an EcoNet EN751221 with a 128 MiB SPI-NAND and
+a 0x2200000 byte boot bank.  The bootloader of this board decompresses the
+kernel to 0x80020000 and the stock header carries the same load and entry
+address, so the layout needs those values rather than the generic 16M ones.
+
+Layout id, maximum length, load address, entry address and rootfs offset were
+read from a stock image header of the same board model and from the stock
+partition map; they are not borrowed from a different TP-Link device.
+
+fw_max_len was 0x2200000 (34 MiB) while the vc220g3u DTS still declared the
+separate tclinux_alt/openwrt_ubi windows.  Those were merged into one 112 MiB
+UBI partition (0x600000 + 0x6fe0000), so the byte stream handed to this tool
+is now well past 34 MiB and the old bound rejects it with "images are too big".
+The value below is the whole flash minus the bootloader region and the
+bad-block pool: everything from 0x1e0000 (the tclinux start this header
+describes) up to 0x75e0000, i.e. 0x7400000.  It is a validation bound only --
+the real fw_length written into the header comes from the actual image length
+(see 012-mktplinkfw2-vc220g3u-kernel-len-lzma.patch) -- but it has to be at
+least as large as the image or the build stops here.
+
+diff --git a/src/mktplinkfw2.c b/src/mktplinkfw2.c
+index 1255a39..00681ad 100644
+--- a/src/mktplinkfw2.c
++++ b/src/mktplinkfw2.c
+@@ -185,6 +185,12 @@ static struct flash_layout layouts[] = {
+ 		.kernel_la      = 0x80060000,
+ 		.kernel_ep      = 0x80060000,
+ 		.rootfs_ofs     = 0x140000,
++	}, {
++		.id             = "vc220g3u",
++		.fw_max_len     = 0x7400000,
++		.kernel_la      = 0x80020000,
++		.kernel_ep      = 0x80020000,
++		.rootfs_ofs     = 0x200000,
+ 	}, {
+ 		/* terminating entry */
+ 	}

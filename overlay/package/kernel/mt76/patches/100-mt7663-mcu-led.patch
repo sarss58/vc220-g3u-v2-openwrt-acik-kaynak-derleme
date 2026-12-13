@@ -1,0 +1,121 @@
+--- a/mt76_connac_mcu.h
++++ b/mt76_connac_mcu.h
+@@ -1231,6 +1231,7 @@ enum {
+ 	MCU_EXT_CMD_CHANNEL_SWITCH = 0x08,
+ 	MCU_EXT_CMD_SET_TX_POWER_CTRL = 0x11,
+ 	MCU_EXT_CMD_FW_LOG_2_HOST = 0x13,
++	MCU_EXT_CMD_LED_CTRL = 0x17,
+ 	MCU_EXT_CMD_TXBF_ACTION = 0x1e,
+ 	MCU_EXT_CMD_EFUSE_BUFFER_MODE = 0x21,
+ 	MCU_EXT_CMD_THERMAL_PROT = 0x23,
+--- a/mt7615/mt7615.h
++++ b/mt7615/mt7615.h
+@@ -191,6 +191,9 @@ struct mt7615_phy {
+ 	struct work_struct roc_work;
+ 	struct timer_list roc_timer;
+ 	wait_queue_head_t roc_wait;
++	struct work_struct led_work;
++	atomic_t led_on;
++	atomic_t led_last_on;
+ 	bool roc_grant;
+ 
+ #ifdef CONFIG_NL80211_TESTMODE
+--- a/mt7615/init.c
++++ b/mt7615/init.c
+@@ -323,6 +323,8 @@ void mt7615_init_work(struct mt7615_dev
+ 	mt7615_phy_init(dev);
+ 	mt76_connac_mcu_del_wtbl_all(&dev->mt76);
+ 	mt7615_check_offload_capability(dev);
++	if (is_mt7663(&dev->mt76))
++		schedule_work(&dev->phy.led_work);
+ }
+ EXPORT_SYMBOL_GPL(mt7615_init_work);
+ 
+@@ -462,6 +464,42 @@ u32 mt7615_reg_map(struct mt7615_dev *de
+ }
+ EXPORT_SYMBOL_GPL(mt7615_reg_map);
+ 
++static void mt7663_led_work_fn(struct work_struct *work)
++{
++	struct mt7615_phy *phy = container_of(work, struct mt7615_phy, led_work);
++	struct mt7615_dev *dev = phy->dev;
++	int on = atomic_read(&phy->led_on);
++	struct {
++		__le32 led_idx;
++		u8 behavior;
++		u8 off_time;
++		u8 on_time;
++		u8 flags;
++	} __packed req = {
++		.led_idx = cpu_to_le32(phy->mt76->leds.pin),
++		.behavior = on ? 1 : 0,
++		.off_time = 0,
++		.on_time = 0,
++		.flags = (phy->mt76->leds.al ? BIT(7) : 0) | BIT(5) | 0x02,
++	};
++
++	if (!test_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state) ||
++	    test_bit(MT76_RESET, &dev->mphy.state))
++		return;
++
++	if (atomic_xchg(&phy->led_last_on, on) == on)
++		return;
++
++	if (!mt76_connac_pm_ref(phy->mt76, &dev->pm)) {
++		atomic_set(&phy->led_last_on, -1);
++		return;
++	}
++
++	mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(LED_CTRL),
++			  &req, sizeof(req), false);
++	mt76_connac_pm_unref(phy->mt76, &dev->pm);
++}
++
+ static void
+ mt7615_led_set_config(struct led_classdev *led_cdev,
+ 		      u8 delay_on, u8 delay_off)
+@@ -474,6 +506,14 @@ mt7615_led_set_config(struct led_classde
+ 	mphy = container_of(led_cdev, struct mt76_phy, leds.cdev);
+ 	dev = container_of(mphy->dev, struct mt7615_dev, mt76);
+ 
++	if (is_mt7663(&dev->mt76)) {
++		struct mt7615_phy *phy = mphy->priv;
++
++		atomic_set(&phy->led_on, delay_on ? 1 : 0);
++		schedule_work(&phy->led_work);
++		return;
++	}
++
+ 	if (!mt76_connac_pm_ref(mphy, &dev->pm))
+ 		return;
+ 
+@@ -504,6 +544,10 @@ int mt7615_led_set_blink(struct led_clas
+ 			 unsigned long *delay_off)
+ {
+ 	u8 delta_on, delta_off;
++	struct mt76_phy *mphy = container_of(led_cdev, struct mt76_phy, leds.cdev);
++
++	if (is_mt7663(mphy->dev))
++		return -EINVAL;
+ 
+ 	delta_off = max_t(u8, *delay_off / 10, 1);
+ 	delta_on = max_t(u8, *delay_on / 10, 1);
+@@ -635,6 +678,8 @@ void mt7615_init_device(struct mt7615_de
+ 	init_waitqueue_head(&dev->phy.roc_wait);
+ 
+ 	INIT_WORK(&dev->phy.roc_work, mt7615_roc_work);
++	INIT_WORK(&dev->phy.led_work, mt7663_led_work_fn);
++	atomic_set(&dev->phy.led_last_on, -1);
+ 	timer_setup(&dev->phy.roc_timer, mt7615_roc_timer, 0);
+ 
+ 	mt7615_init_wiphy(hw);
+--- a/mt7615/pci_init.c
++++ b/mt7615/pci_init.c
+@@ -116,6 +116,7 @@ void mt7615_unregister_device(struct mt7
+ 	mcu_running = mt7615_wait_for_mcu_init(dev);
+ 
+ 	mt7615_unregister_ext_phy(dev);
++	cancel_work_sync(&dev->phy.led_work);
+ 	mt76_unregister_device(&dev->mt76);
+ 	if (mcu_running)
+ 		mt7615_mcu_exit(dev);

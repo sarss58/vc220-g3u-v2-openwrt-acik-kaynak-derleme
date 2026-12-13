@@ -1,0 +1,190 @@
+diff -Naur econet_eth_p03_base/econet_eth.c econet_eth_p04_new/econet_eth.c
+--- a/econet_eth.c	2026-12-08 21:57:41.618838199 +0300
++++ b/econet_eth.c	2026-12-08 21:57:41.642838196 +0300
+@@ -261,11 +261,11 @@
+ {
+ 	memset(cfg, 0, sizeof(*cfg));
+ 	for (int i = 0; i < QDMA_NUM_CHAINS; i++)
+-		cfg->num_rx_descs[i] = 128;
++		cfg->num_rx_descs[i] = 256;
+ 	for (int i = 0; i < QDMA_NUM_CHAINS; i++)
+-		cfg->num_tx_descs[i] = 128;
++		cfg->num_tx_descs[i] = 256;
+ 	for (int i = 0; i < QDMA_NUM_TX_DONE; i++)
+-		cfg->done_list_size[i] = 256;
++		cfg->done_list_size[i] = 512;
+ 	cfg->fwd_max_packet_size = EN75_MAX_PACKET_SIZE;
+ 	cfg->fwd_low_threshold = 32;
+ 	cfg->num_fwd_descs = 256;
+diff -Naur econet_eth_p03_base/econet_port.c econet_eth_p04_new/econet_port.c
+--- a/econet_port.c	2026-12-08 21:57:41.626838198 +0300
++++ b/econet_port.c	2026-12-08 21:57:41.642838196 +0300
+@@ -458,9 +458,8 @@
+ 	struct net_device *ndev;
+ 	int err;
+ 
+-	ndev = devm_alloc_etherdev_mqs(eth->dev, sizeof(*port),
+-				       EN75_NUM_SOFT_QUEUES,
+-				       EN75_NUM_SOFT_QUEUES);
++	/* Donanim tek TX kuyrugu (qid=0) kullandigi ve L1 D-cache 32 KB oldugu icin 1 TX/1 RX kuyruk */
++	ndev = devm_alloc_etherdev_mqs(eth->dev, sizeof(*port), 1, 1);
+ 	if (!ndev) {
+ 		dev_err(eth->dev, "alloc_etherdev failed\n");
+ 		return ERR_PTR(-ENOMEM);
+diff -Naur econet_eth_p03_base/econet_qdma.c econet_eth_p04_new/econet_qdma.c
+--- a/econet_qdma.c	2026-12-08 21:57:41.626838198 +0300
++++ b/econet_qdma.c	2026-12-08 21:57:41.642838196 +0300
+@@ -8,6 +8,9 @@
+ #include <net/dsa.h>
+ #include <linux/platform_device.h>
+ #include <linux/of_reserved_mem.h>
++#include <linux/prefetch.h>
++
++#define EN75_RX_HEADROOM	32
+ 
+ #include "asm-generic/int-ll64.h"
+ #include "linux/bitmap.h"
+@@ -139,12 +142,12 @@
+ 		WARN_ON_ONCE(e->dma_addr);
+ 		e->buf = page_address(page) + offset;
+ 		e->dma_addr = page_pool_get_dma_addr(page) + offset;
+-		e->dma_len = SKB_WITH_OVERHEAD(q->buf_size);
++		e->dma_len = SKB_WITH_OVERHEAD(q->buf_size) - EN75_RX_HEADROOM - 2;
+ 
+ 		WRITE_ONCE(pdesc->info, ((struct desc_info) {
+ 			.word = FIELD_PREP(DESC_INFO_PKT_LEN_MASK, e->dma_len)
+ 		}));
+-		WRITE_ONCE(pdesc->pkt_addr, e->dma_addr);
++		WRITE_ONCE(pdesc->pkt_addr, e->dma_addr + EN75_RX_HEADROOM);
+ 		for (i = 0; i < ARRAY_SIZE(pdesc->msg.raw); i++)
+ 			WRITE_ONCE(pdesc->msg.raw[i], 0);
+ 	}
+@@ -160,51 +163,46 @@
+ 				     enum dma_data_direction dir)
+ {
+ 	struct en75_q_rx_ent *e = &q->entry[cpu_i];
++	struct desc_info info = READ_ONCE(q->desc[cpu_i].info);
++	dma_addr_t dma_addr = e->dma_addr;
++	struct qdma_desc_erx erx;
+ 	struct sk_buff *skb;
+ 	struct page *page;
+-	struct desc desc;
+-	u32 hash;
+ 	u8 sport;
+ 	int len;
+ 
+-	memcpy(&desc, &q->desc[cpu_i], sizeof(desc));
++	erx.bitfield_0 = READ_ONCE(q->desc[cpu_i].msg.erx.bitfield_0);
+ 
+-	dma_sync_single_for_cpu(q->qdma->dev, e->dma_addr,
+-				SKB_WITH_OVERHEAD(q->buf_size), dir);
+-	
+ 	/* Not needed but a couple of WARN_ON_ONCE() check this later */
+ 	e->dma_addr = 0;
+ 
+-	/* Make debug more readable */
+-	WRITE_ONCE(q->desc[cpu_i].pkt_addr, 0);
+-
+-	len = get_desc_info_pkt_len(&desc.info);
+-	if (!len || len > SKB_WITH_OVERHEAD(q->buf_size))
++	len = get_desc_info_pkt_len(&info);
++	if (unlikely(!len || len > e->dma_len))
+ 		goto return_page;
+ 
+-	if (WARN_ON_ONCE(is_desc_info_nls(&desc.info)))
++	if (unlikely(is_desc_info_nls(&info)))
+ 		goto return_page;
+ 
++	/* Sadece gercek paket uzunlugu (+2B RX hizalama) kadar D-cache invalidate et */
++	dma_sync_single_for_cpu(q->qdma->dev, dma_addr + EN75_RX_HEADROOM,
++				len + 2, dir);
++	prefetch(e->buf + EN75_RX_HEADROOM + 2);
++	prefetch(e->buf + EN75_RX_HEADROOM + 34);
++
+ 	skb = napi_build_skb(e->buf, q->buf_size);
+-	if (!skb)
++	if (unlikely(!skb))
+ 		goto return_page;
+ 
++	skb_reserve(skb, EN75_RX_HEADROOM + 2);
+ 	__skb_put(skb, len);
+ 	skb_mark_for_recycle(skb);
+ 	skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 
+-	hash = get_erx_ppe_entry(&desc.msg.erx);
+-	skb_set_hash(skb, jhash_1word(hash, 0),
+-		     PKT_HASH_TYPE_L4);
+-
+-	/* TODO: When we begin supporting the PPE, we will handle
+-	 *       PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED here. */
+-
+-	sport = get_erx_sport(&desc.msg.erx);
+-	if (en75_rx_before_recv(q->qdma->eth, skb, sport))
++	sport = get_erx_sport(&erx);
++	if (unlikely(en75_rx_before_recv(q->qdma->eth, skb, sport)))
+ 		dev_kfree_skb(skb);
+ 	else
+-		napi_gro_receive(&q->napi, skb);
++		netif_receive_skb(skb);
+ 
+ 	return;
+ 
+@@ -366,6 +364,9 @@
+ 		purpose = IRQ_PURPOSE(DONE, RX, q - &qdma->q_rx[0]);
+ 		b = en751221_irq_bit(purpose);
+ 		en75_qdma_set_irqmask(qdma, b, true);
++		if (((q->cpu_i + 1) % q->ndesc) !=
++		    en75_rreg(&q->qchain_regs->rx_hwi))
++			napi_schedule(napi);
+ 	}
+ 
+ 	return done;
+@@ -430,8 +431,8 @@
+ #define IRQ_RING_IDX_MASK		GENMASK(20, 16)
+ #define IRQ_DESC_IDX_MASK		GENMASK(15, 0)
+ 
+-#define EN75_TX_DONE_KICK_NS	500000
+-#define EN75_RX_KICK_NS		1000000
++#define EN75_TX_DONE_KICK_NS	4000000
++#define EN75_RX_KICK_NS		20000000
+ 
+ static enum hrtimer_restart en75_tx_done_kick(struct hrtimer *t)
+ {
+@@ -688,7 +689,7 @@
+ 
+ 	memset(q->desc, 0, sizeof(*q->desc));
+ 
+-	netif_napi_add(qdma->napi_dev, &q->napi, en75_qdma_rx_napi_poll);
++	netif_napi_add_weight(qdma->napi_dev, &q->napi, en75_qdma_rx_napi_poll, 128);
+ 	hrtimer_setup(&q->kick, en75_rx_kick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+ 	en75_wreg(dma_addr, &q->qchain_regs->rxbase);
+@@ -782,8 +783,9 @@
+ 	en75_wreg(dma_addr, &qdma->regs->done_queue.address);
+ 	struct qregs_doneq_cfg cfg = en75_rreg(&qdma->regs->done_queue.config);
+ 	set_qregs_doneq_cfg_size(&cfg, size);
+-	set_qregs_doneq_cfg_int_threshold(&cfg, 1);
++	set_qregs_doneq_cfg_int_threshold(&cfg, 8);
+ 	en75_wreg(cfg, &qdma->regs->done_queue.config);
++	en75_wreg(10U, &qdma->regs->done_queue.wait_time); /* 200us donanim zamanlayicisi */
+ 
+ 	return 0;
+ }
+@@ -976,6 +978,8 @@
+ 	}
+ 
+ 	qcfg = (struct qregs_qcfg) { 0 };
++	/* MIPS 34Kc hizalama tuzaklarini (do_ade) onlemek icin 2-bayt RX kaydirma */
++	set_qregs_qcfg_rx_2b_offset(&qcfg, true);
+ 	set_qregs_qcfg_msg_word_swap(&qcfg, true);
+ 	set_qregs_qcfg_dscp_byte_swap(&qcfg, qdma->soc->dscp_byte_swap);
+ 	set_qregs_qcfg_payload_byte_sw(&qcfg, true);
+@@ -1235,7 +1239,7 @@
+ 	if (!qdma->napi_dev)
+ 		return ERR_PTR(-ENOMEM);
+ 
+-	qdma->napi_dev->threaded = true;
++	qdma->napi_dev->threaded = false;
+ 	snprintf(qdma->napi_dev->name, sizeof qdma->napi_dev->name, "qdma%d_eth", id);
+ 
+ 	err = en75_init(eth->dev, qdma, irqs, num_irqs);

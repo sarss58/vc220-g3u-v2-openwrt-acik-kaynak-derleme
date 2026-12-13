@@ -1,0 +1,48 @@
+#!/bin/sh /etc/rc.common
+# TP-Link VC220-G3u v2 (EN751221) VDSL2 DMT + PTM Başlatma Servisi
+
+START=18
+STOP=85
+
+dsl_wan_enabled() {
+	local wan_dev wan_auto
+	wan_dev=$(uci -q get network.wan.device || uci -q get network.wan.ifname)
+	if [ -n "$wan_dev" ]; then
+		case "$wan_dev" in
+			*eth1*)
+				wan_auto=$(uci -q get network.wan.auto)
+				[ "$wan_auto" = "0" ] && return 1
+				return 0
+				;;
+		esac
+	fi
+	for sec in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)\.\(device\|ifname\)=['\"]\?eth1.*/\1/p"); do
+		[ "$(uci -q get "network.$sec.auto")" = "0" ] || return 0
+	done
+	return 1
+}
+
+start() {
+	[ -d /sys/class/net/eth1 ] && ip link set eth1 down 2>/dev/null
+
+	grep -q "^ecnt_dmt_612 " /proc/modules || insmod /lib/modules/$(uname -r)/ecnt_dmt_612.ko
+	grep -q "^econet_ptm " /proc/modules || insmod /lib/modules/$(uname -r)/econet_ptm.ko
+
+	if [ -w /proc/ecnt_dsl/cmd ]; then
+		if dsl_wan_enabled; then
+			echo "kick 160" > /proc/ecnt_dsl/cmd
+			echo "multimode" > /proc/ecnt_dsl/cmd
+			logger -t ecnt_dsl "DMT PHY baslatildi (kick=160, multimode)"
+		else
+			echo "kick 0" > /proc/ecnt_dsl/cmd
+			logger -t ecnt_dsl "DSL WAN devre disi, DMT kick durduruldu"
+		fi
+	fi
+}
+
+stop() {
+	[ -w /proc/ecnt_dsl/cmd ] && echo "kick 0" > /proc/ecnt_dsl/cmd
+	if [ -w /proc/ecnt_ptm/reset ]; then
+		echo 1 > /proc/ecnt_ptm/reset
+	fi
+}

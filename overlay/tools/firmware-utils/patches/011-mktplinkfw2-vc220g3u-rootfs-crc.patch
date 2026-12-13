@@ -1,0 +1,156 @@
+From: VC220-G3u V2 OpenWrt port
+Subject: mktplinkfw2: write rootfs geometry and image CRC for combined images
+
+The stock TP-Link bootloader on the EcoNet EN751221 boards also reads three
+header words that mktplinkfw2 leaves at 0xff for combined (-c) images:
+
+  0x7c rootfs_ofs   offset of the filesystem inside the image
+  0x80 rootfs_len   its length
+  0x98 image_crc    ~crc32 over the image body starting at 0x200
+
+For combined images mktplinkfw2 skips the rootfs pair on purpose, because the
+older VxWorks-style parser ignores it.  On this SoC family it does not: the
+bootloader derives the squashfs/UBI window from those two words.  The CRC word
+is not part of struct fw_header at all, so it was never written.
+
+Measured on stock images of this SoC family the stored CRC reproduces exactly
+with
+
+    crc = ~zlib.crc32(image[0x200:], 0) & 0xffffffff
+
+and in C that is
+
+    cyg_crc32_accumulate(0xffffffff, image + 0x200, len - 0x200)
+
+not ~cyg_crc32().  The field at 0x98 lies in the header (0x98 < 0x200), so it
+never pollutes the CRC input and needs no zeroing.  Negative controls
+(plain crc32, ~crc32(body, 0xffffffff), CRC over the whole file) all differ.
+
+Also write the fixed identifier block at 0x54..0x63, the 0xaa55aa55 marker at
+0x64 and the 0x03 low byte of the version word, all of which the stock images
+carry byte-identically.
+
+For combined images the UBI window is located by scanning the payload for the
+"UBI#" magic, so rootfs_ofs/rootfs_len describe that window.
+
+Gate everything behind FLAG_ROOTFS_CRC_IN_HDR, bound to the vc220g3u layout
+only, so every other board keeps byte-identical output.
+
+--- a/src/mktplinkfw2.c
++++ b/src/mktplinkfw2.c
+@@ -26,6 +26,7 @@
+ 
+ #include "md5.h"
+ #include "mktplinkfw-lib.h"
++#include "cyg_crc.h"
+ 
+ struct fw_header {
+ 	uint32_t	version;			/* 0x00: header version */
+@@ -58,6 +59,7 @@
+ } __attribute__ ((packed));
+ 
+ #define FLAG_LE_KERNEL_LA_EP			0x00000001	/* Little-endian used for kernel load address & entry point */
++#define FLAG_ROOTFS_CRC_IN_HDR			0x00000002	/* combined: write rootfs pair + image crc at 0x98 */
+ 
+ struct board_info {
+ 	char		*id;
+@@ -256,6 +258,9 @@
+ 
+ 	board = &custom_board;
+ 
++	if (layout_id != NULL && !strcmp(layout_id, "vc220g3u"))
++		board->flags |= FLAG_ROOTFS_CRC_IN_HDR;
++
+ 	if (layout_id == NULL) {
+ 		ERR("flash layout is not specified");
+ 		return -1;
+@@ -390,7 +395,10 @@
+ 
+ 	memset(hdr, '\xff', sizeof(struct fw_header));
+ 
+-	hdr->version = htonl(bswap_32(hdr_ver));
++	if (board->flags & FLAG_ROOTFS_CRC_IN_HDR)
++		hdr->version = htonl(bswap_32(hdr_ver) | hdr_ver);
++	else
++		hdr->version = htonl(bswap_32(hdr_ver));
+ 	ver_len = strlen(version);
+ 	if (ver_len > (sizeof(hdr->fw_version) - 1))
+ 		ver_len = sizeof(hdr->fw_version) - 1;
+@@ -423,10 +431,42 @@
+ 		 */
+ 		hdr->rootfs_ofs = htonl(rootfs_ofs);
+ 		hdr->rootfs_len = htonl(rootfs_info.file_size);
++	} else if (board->flags & FLAG_ROOTFS_CRC_IN_HDR) {
++		/*
++		 * Combined image: the filesystem (UBI or squashfs) sits
++		 * directly after the kernel in the same blob.  The stock
++		 * bootloader reads its window from these two words.
++		 * We scan the body for the UBI magic ("UBI#") to find where
++		 * the filesystem starts; if not found we leave 0.
++		 */
++		uint32_t fs_ofs = 0;
++		uint32_t i;
++		for (i = sizeof(struct fw_header); i + 4 < (uint32_t)len; i++) {
++			if (memcmp(buf + i, "UBI#", 4) == 0) {
++				fs_ofs = i;
++				break;
++			}
++		}
++		hdr->rootfs_ofs = htonl(fs_ofs);
++		hdr->rootfs_len = htonl(len - fs_ofs);
+ 	}
+ 
+ 	hdr->unk2 = htonl(0);
+-	hdr->unk3 = htonl(0xffffffff);
++	if (board->flags & FLAG_ROOTFS_CRC_IN_HDR) {
++		/*
++		 * Fixed identifier block, byte-identical in both the public
++		 * stock image and the on-device dump.  unk3 is the 0xaa55aa55
++		 * marker that follows it.
++		 */
++		static const uint8_t fs_id[MD5SUM_LEN] = {
++			0x55, 0xaa, 0x55, 0xaa, 0xf1, 0xe2, 0xd3, 0xc4,
++			0xe5, 0xa6, 0x6a, 0x5e, 0x4c, 0x3d, 0x2e, 0x1f,
++		};
++		memcpy(hdr->md5sum2, fs_id, sizeof(hdr->md5sum2));
++		hdr->unk3 = htonl(0xaa55aa55);
++	} else {
++		hdr->unk3 = htonl(0xffffffff);
++	}
+ 	hdr->unk4 = htons(0x55aa);
+ 	hdr->unk5 = 0xa5;
+ 
+@@ -443,6 +483,22 @@
+ 	}
+ 
+ 	get_md5(buf, len, hdr->md5sum1);
++
++	if (board->flags & FLAG_ROOTFS_CRC_IN_HDR) {
++		/*
++		 * Image CRC at 0x98, verified against two stock images of
++		 * this SoC family:
++		 *     crc = ~zlib.crc32(image[0x200:], 0)
++		 *     == cyg_crc32_accumulate(0xffffffff, body, len)
++		 * The field reads as zero while the CRC is computed.
++		 */
++		uint32_t *crc_p = (uint32_t *)((char *)hdr + 0x98);
++		uint32_t crc;
++
++		*crc_p = 0;
++		crc = cyg_crc32_accumulate(0xffffffff, buf + 0x200, len - 0x200);
++		*crc_p = htonl(crc);
++	}
+ }
+ 
+ /* fill_header get called by mktplinkfw_lib to fill the header in front of the kernel. */
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -86,7 +86,7 @@
+ FW_UTIL(mksercommfw "" "" "")
+ FW_UTIL(mktitanimg "" "" "")
+ FW_UTIL(mktplinkfw "src/mktplinkfw-lib.c;src/md5.c" -fgnu89-inline "")
+-FW_UTIL(mktplinkfw2 "src/mktplinkfw-lib.c;src/md5.c" -fgnu89-inline "")
++FW_UTIL(mktplinkfw2 "src/mktplinkfw-lib.c;src/md5.c;src/cyg_crc32.c" -fgnu89-inline "")
+ FW_UTIL(mkwrggimg src/md5.c "" "")
+ FW_UTIL(mkwrgimg src/md5.c "" "")
+ FW_UTIL(mkzcfw src/cyg_crc32.c "" "")

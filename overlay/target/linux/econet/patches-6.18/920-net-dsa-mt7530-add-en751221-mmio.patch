@@ -1,0 +1,150 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] net: dsa: mt7530: add EcoNet EN751221 MMIO internal switch support
+
+--- a/drivers/net/dsa/mt7530.h
++++ b/drivers/net/dsa/mt7530.h
+@@ -21,6 +21,7 @@
+ 	ID_MT7988 = 3,
+ 	ID_EN7581 = 4,
+ 	ID_AN7583 = 5,
++	ID_EN751221 = 6,
+ };
+ 
+ #define	NUM_TRGMII_CTRL			5
+--- a/drivers/net/dsa/mt7530-mmio.c
++++ b/drivers/net/dsa/mt7530-mmio.c
+@@ -14,6 +14,7 @@
+ 	{ .compatible = "airoha,an7583-switch", .data = &mt753x_table[ID_AN7583], },
+ 	{ .compatible = "airoha,en7581-switch", .data = &mt753x_table[ID_EN7581], },
+ 	{ .compatible = "mediatek,mt7988-switch", .data = &mt753x_table[ID_MT7988], },
++	{ .compatible = "econet,en751221-switch", .data = &mt753x_table[ID_EN751221], },
+ 	{ /* sentinel */ },
+ };
+ MODULE_DEVICE_TABLE(of, mt7988_of_match);
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -2430,39 +2430,45 @@
+ 
+ 	id = mt7530_read(priv, MT7530_CREV);
+ 	id >>= CHIP_NAME_SHIFT;
+-	if (id != MT7530_ID) {
++	if (priv->id == ID_EN751221) {
++		dev_info(priv->dev, "EN751221 internal GSW (CREV=0x%x, TRAP=0x%x)\n",
++			 id, val);
++	} else if (id != MT7530_ID) {
+ 		dev_err(priv->dev, "chip %x can't be supported\n", id);
+ 		return -ENODEV;
+ 	}
+ 
+-	if ((val & MT7530_XTAL_MASK) == MT7530_XTAL_20MHZ) {
++	if (priv->id != ID_EN751221 &&
++	    (val & MT7530_XTAL_MASK) == MT7530_XTAL_20MHZ) {
+ 		dev_err(priv->dev,
+ 			"MT7530 with a 20MHz XTAL is not supported!\n");
+ 		return -EINVAL;
+ 	}
+ 
+-	/* Reset the switch through internal reset */
+-	mt7530_write(priv, MT7530_SYS_CTRL,
+-		     SYS_CTRL_PHY_RST | SYS_CTRL_SW_RST |
+-		     SYS_CTRL_REG_RST);
+-
+-	/* Lower Tx driving for TRGMII path */
+-	for (i = 0; i < NUM_TRGMII_CTRL; i++)
+-		mt7530_write(priv, MT7530_TRGMII_TD_ODT(i),
+-			     TD_DM_DRVP(8) | TD_DM_DRVN(8));
+-
+-	for (i = 0; i < NUM_TRGMII_CTRL; i++)
+-		mt7530_rmw(priv, MT7530_TRGMII_RD(i),
+-			   RD_TAP_MASK, RD_TAP(16));
++	if (priv->id != ID_EN751221) {
++		/* Reset the switch through internal reset */
++		mt7530_write(priv, MT7530_SYS_CTRL,
++			     SYS_CTRL_PHY_RST | SYS_CTRL_SW_RST |
++			     SYS_CTRL_REG_RST);
++
++		/* Lower Tx driving for TRGMII path */
++		for (i = 0; i < NUM_TRGMII_CTRL; i++)
++			mt7530_write(priv, MT7530_TRGMII_TD_ODT(i),
++				     TD_DM_DRVP(8) | TD_DM_DRVN(8));
++
++		for (i = 0; i < NUM_TRGMII_CTRL; i++)
++			mt7530_rmw(priv, MT7530_TRGMII_RD(i),
++				   RD_TAP_MASK, RD_TAP(16));
+ 
+-	/* Allow modifying the trap and directly access PHY registers via the
+-	 * MDIO bus the switch is on.
+-	 */
+-	mt7530_rmw(priv, MT753X_MTRAP, MT7530_CHG_TRAP |
+-		   MT7530_PHY_INDIRECT_ACCESS, MT7530_CHG_TRAP);
++		/* Allow modifying the trap and directly access PHY registers via the
++		 * MDIO bus the switch is on.
++		 */
++		mt7530_rmw(priv, MT753X_MTRAP, MT7530_CHG_TRAP |
++			   MT7530_PHY_INDIRECT_ACCESS, MT7530_CHG_TRAP);
+ 
+-	if ((val & MT7530_XTAL_MASK) == MT7530_XTAL_40MHZ)
+-		mt7530_pll_setup(priv);
++		if ((val & MT7530_XTAL_MASK) == MT7530_XTAL_40MHZ)
++			mt7530_pll_setup(priv);
++	}
+ 
+ 	mt753x_trap_frames(priv);
+ 
+@@ -2847,6 +2853,29 @@
+ 	}
+ }
+ 
++static void en751221_mac_port_get_caps(struct dsa_switch *ds, int port,
++				       struct phylink_config *config)
++{
++	config->mac_capabilities |= MAC_10 | MAC_100 | MAC_1000FD;
++	config->lpi_capabilities = 0;
++
++	switch (port) {
++	case 0 ... 4:
++		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
++			  config->supported_interfaces);
++		__set_bit(PHY_INTERFACE_MODE_GMII,
++			  config->supported_interfaces);
++		break;
++
++	case 6:
++		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
++			  config->supported_interfaces);
++		__set_bit(PHY_INTERFACE_MODE_TRGMII,
++			  config->supported_interfaces);
++		break;
++	}
++}
++
+ static void
+ mt7530_mac_config(struct dsa_switch *ds, int port, unsigned int mode,
+ 		  phy_interface_t interface)
+@@ -3174,7 +3202,8 @@
+ 	 * forwarded to the numerically smallest CPU port whose conduit
+ 	 * interface is up.
+ 	 */
+-	if (priv->id != ID_MT7530 && priv->id != ID_MT7621)
++	if (priv->id != ID_MT7530 && priv->id != ID_MT7621 &&
++	    priv->id != ID_EN751221)
+ 		return;
+ 
+ 	mask = BIT(cpu_dp->index);
+@@ -3377,6 +3406,16 @@
+ 		.phy_write_c45 = mt7531_ind_c45_phy_write,
+ 		.mac_port_get_caps = en7581_mac_port_get_caps,
+ 	},
++	[ID_EN751221] = {
++		.id = ID_EN751221,
++		.pcs_ops = &mt7530_pcs_ops,
++		.sw_setup = mt7530_setup,
++		.phy_read_c22 = mt7531_ind_c22_phy_read,
++		.phy_write_c22 = mt7531_ind_c22_phy_write,
++		.phy_read_c45 = mt7531_ind_c45_phy_read,
++		.phy_write_c45 = mt7531_ind_c45_phy_write,
++		.mac_port_get_caps = en751221_mac_port_get_caps,
++	},
+ };
+ EXPORT_SYMBOL_GPL(mt753x_table);
+ 

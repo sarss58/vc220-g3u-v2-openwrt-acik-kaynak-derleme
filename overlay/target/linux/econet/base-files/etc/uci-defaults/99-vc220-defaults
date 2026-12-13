@@ -1,0 +1,5 @@
+uci -q batch << 'UCI'
+set firewall.@defaults[0].flow_offloading='1'
+commit firewall
+UCI
+exit 0

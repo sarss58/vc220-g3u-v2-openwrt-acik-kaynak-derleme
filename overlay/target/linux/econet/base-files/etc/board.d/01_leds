@@ -1,0 +1,21 @@
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+case "$(board_name)" in
+tplink,vc220-g3u-v2)
+	ucidef_set_led_wlan "dsl" "DSL" "blue:dsl" "ecnt-dsl"
+	ucidef_set_led_netdev "internet" "Internet" "blue:internet" "pppoe-wan" "link"
+	ucidef_set_led_netdev "lan1" "LAN1" "blue:lan1" "lan1" "link tx rx"
+	ucidef_set_led_netdev "lan2" "LAN2" "blue:lan2" "lan2" "link tx rx"
+	ucidef_set_led_netdev "lan3" "LAN3" "blue:lan3" "lan3" "link tx rx"
+	ucidef_set_led_netdev "wan" "WAN" "blue:wan" "wan" "link tx rx"
+	ucidef_set_led_usbport "usb" "USB" "blue:usb" "usb1-port1" "usb2-port1"
+	ucidef_set_led_netdev "wlan2g" "WLAN 2.4G" "mt76-phy0" "phy0-ap0" "link tx rx"
+	ucidef_set_led_netdev "wlan5g" "WLAN 5G" "mt76-phy1" "phy1-ap0" "link"
+	;;
+esac
+
+board_config_flush
+
+exit 0

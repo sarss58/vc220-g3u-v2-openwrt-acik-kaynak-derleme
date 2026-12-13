@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * TP-Link VC220-G3u v2 (EcoNet EN751221) Tam OpenWrt Board DTS Taslağı
+ * Kaynaklar:
+ *  - Canlı /proc/mtd, /proc/iomem, /proc/bus/pci/devices, /proc/tc3162/led_def
+ *  - Stok mtd1.bin (0x2000 baz MAC), mtd3.bin (0x0 MT7603E, 0x20000 MT7663 EEPROM)
+ *  - Stok tcledctrl.ko / eth_ephy.ko / rcS tersine mühendislik doğrulamaları
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include "en751221.dtsi"
+
+/ {
+	model = "TP-Link VC220-G3u v2";
+	compatible = "tplink,vc220-g3u-v2", "econet,en751221";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_internet_red;
+		led-running = &led_power;
+		led-upgrade = &led_wps;
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x8000000>;
+	};
+
+	chosen {
+		stdout-path = "/serial@1fbf0000:115200";
+		linux,usable-memory-range = <0x00020000 0x07fe0000>;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			label = "blue:power";
+			gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led_dsl: led-dsl {
+			label = "blue:dsl";
+			gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
+		};
+
+		lan1_led: led-lan1 {
+			label = "blue:lan1";
+			gpios = <&gpio0 3 GPIO_ACTIVE_LOW>;
+		};
+
+		lan2_led: led-lan2 {
+			label = "blue:lan2";
+			gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+		};
+
+		lan3_led: led-lan3 {
+			label = "blue:lan3";
+			gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+		};
+
+		wan_led: led-wan {
+			label = "blue:wan";
+			gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
+		};
+
+		led_internet_green: led-internet-green {
+			label = "blue:internet";
+			gpios = <&gpio0 23 GPIO_ACTIVE_LOW>;
+		};
+
+		led_internet_red: led-internet-red {
+			label = "red:internet";
+			gpios = <&gpio0 24 GPIO_ACTIVE_LOW>;
+		};
+
+		led_wps: led-wps {
+			label = "blue:wps";
+			gpios = <&gpio0 25 GPIO_ACTIVE_LOW>;
+		};
+
+		led_usb: led-usb {
+			label = "blue:usb";
+			gpios = <&gpio0 29 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+
+		reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+		};
+
+		wlan {
+			label = "wlan";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio0 26 GPIO_ACTIVE_LOW>;
+		};
+
+		wps {
+			label = "wps";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&gpio0 27 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	dmt: dmt@1f900000 {
+		compatible = "econet,en751221-dmt";
+		reg = <0x1f900000 0x20000>;
+		interrupt-parent = <&intc>;
+		interrupts = <19>; /* stok /proc/interrupts 20 -> intc offset -1 */
+	};
+
+	ptm: ptm@1fb62000 {
+		compatible = "econet,en751221-ptm";
+		reg = <0x1fb62000 0x1000>;
+		econet,gmac = <&gmac1>;
+	};
+
+	reg_usb_vbus1: regulator-usb-vbus1 {
+		compatible = "regulator-fixed";
+		regulator-name = "usb-vbus-gpio19";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio0 19 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+	};
+
+	reg_usb_vbus2: regulator-usb-vbus2 {
+		compatible = "regulator-fixed";
+		regulator-name = "usb-vbus-gpio20";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio0 20 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+	};
+};
+
+&nand {
+	status = "okay";
+	econet,bmt;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partition@0 {
+			label = "boot";
+			reg = <0x00000000 0x00020000>;
+			read-only;
+		};
+
+		partition@20000 {
+			label = "romfile";
+			reg = <0x00020000 0x00080000>;
+			read-only;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				macaddr_romfile: macaddr@2000 {
+					compatible = "mac-base";
+					reg = <0x2000 0x6>;
+					#nvmem-cell-cells = <1>;
+				};
+			};
+		};
+
+		partition@a0000 {
+			label = "config";
+			reg = <0x000a0000 0x00100000>;
+		};
+
+		partition@1a0000 {
+			label = "radio";
+			reg = <0x001a0000 0x00040000>;
+			read-only;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				eeprom_mt7603: eeprom@0 {
+					reg = <0x00000 0x0400>;
+				};
+
+				eeprom_mt7663: eeprom@20000 {
+					reg = <0x20000 0x4da8>;
+				};
+			};
+		};
+
+		partition@1e0000 {
+			label = "tclinux";
+			reg = <0x001e0000 0x02200000>;
+			read-only;
+		};
+
+		partition@23e0000 {
+			label = "tclinux_2";
+			reg = <0x023e0000 0x00420000>;
+			econet,enable-remap;
+		};
+
+		partition@2800000 {
+			label = "ubi";
+			reg = <0x02800000 0x04de0000>;
+			compatible = "linux,ubi";
+		};
+	};
+};
+
+&gmac0 {
+	status = "okay";
+	nvmem-cells = <&macaddr_romfile 0>;
+	nvmem-cell-names = "mac-address";
+};
+
+&gsw {
+	status = "okay";
+};
+
+&gsw_phy0 {
+	status = "okay";
+};
+
+&gsw_phy1 {
+	status = "okay";
+};
+
+&gsw_phy2 {
+	status = "okay";
+};
+
+&gsw_phy4 {
+	status = "okay";
+};
+
+&gsw_port0 {
+	status = "okay";
+	label = "lan1";
+};
+
+&gsw_port1 {
+	status = "okay";
+	label = "lan2";
+};
+
+&gsw_port2 {
+	status = "okay";
+	label = "lan3";
+};
+
+&gsw_port4 {
+	status = "okay";
+	label = "wan";
+};
+
+&gmac1 {
+	status = "okay";
+	nvmem-cells = <&macaddr_romfile 1>;
+	nvmem-cell-names = "mac-address";
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&slot0 {
+	wifi@0,0 {
+		/* MediaTek MT7603E (14c3:7603, 2.4 GHz) */
+		compatible = "mediatek,mt76";
+		reg = <0x0000 0 0 0 0>;
+		nvmem-cells = <&eeprom_mt7603>, <&macaddr_romfile 6>;
+		nvmem-cell-names = "eeprom", "mac-address";
+
+		led {
+			led-sources = <0>;
+			led-active-low;
+		};
+	};
+};
+
+&pcie1 {
+	status = "okay";
+};
+
+&slot1 {
+	wifi@0,0 {
+		/* MediaTek MT7663 (14c3:7663, 5 GHz) */
+		compatible = "mediatek,mt7663";
+		reg = <0x0000 0 0 0 0>;
+		nvmem-cells = <&eeprom_mt7663>, <&macaddr_romfile 7>;
+		nvmem-cell-names = "eeprom", "mac-address";
+
+		led {
+			led-sources = <1>;
+			led-active-low;
+		};
+	};
+};

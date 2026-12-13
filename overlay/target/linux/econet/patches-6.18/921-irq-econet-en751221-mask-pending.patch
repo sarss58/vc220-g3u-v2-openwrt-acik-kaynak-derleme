@@ -1,0 +1,32 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] irqchip/econet-en751221: mask pending IRQs with mask registers and lock RMW
+
+REG_PENDING0/1 on EN751221 report raw unmasked hardware status bits
+(including shadow interrupts for VPE#1). Dispatching unmasked bits on
+every interrupt wastes cycles on unmapped hwirqs and can cause storms if
+a level-triggered IRQ is masked. Mask pending bits against REG_MASK0/1
+before dispatching, and serialize REG_MASK RMW updates with a raw spinlock.
+
+--- a/drivers/irqchip/irq-econet-en751221.c
++++ b/drivers/irqchip/irq-econet-en751221.c
+@@ -25,6 +25,7 @@
+ #include <linux/io.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
++#include <linux/spinlock.h>
+ #include <linux/of_irq.h>
+ #include <linux/irqdomain.h>
+ #include <linux/irqchip.h>
+@@ -136,8 +137,10 @@
+ 
+ 	chained_irq_enter(chip, desc);
+ 
+-	pending0 = ioread32(econet_intc.membase + REG_PENDING0);
+-	pending1 = ioread32(econet_intc.membase + REG_PENDING1);
++	pending0 = ioread32(econet_intc.membase + REG_PENDING0) &
++		   ioread32(econet_intc.membase + REG_MASK0);
++	pending1 = ioread32(econet_intc.membase + REG_PENDING1) &
++		   ioread32(econet_intc.membase + REG_MASK1);
+ 
+ 	if (unlikely(!(pending0 | pending1))) {
+ 		spurious_interrupt();

@@ -1,0 +1,50 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: mt7615: fix MT7663 non-offload chfreq race and wifi-down PM state
+
+Two issues break 5 GHz AP operation on MT7663 with non-offload N9 firmware
+(prefer_offload_fw=false):
+
+1. In mt7615_set_channel(), the driver reads MT_CHFREQ(ext_phy) right after
+   mt7615_mcu_set_chan_info() returns, before N9 finishes updating the
+   hardware channel frequency register. phy->chfreq latches on a stale value,
+   causing mt7615_mac_fill_rx() to drop every client RX management frame
+   (ProbeReq/Auth/Assoc) with -EINVAL. Poll MT_CHFREQ briefly for the
+   expected channel and fall back to chandef hw_value if still 0.
+
+2. In mt7615_mcu_ctrl_pm_state(), entering PM sleep via mt76_connac_mcu_set_pm
+   on MT7663 non-offload firmware (called from mt7615_stop() on wifi down)
+   leaves N9 in a non-responsive state after wifi up until cold reboot.
+   Skip mt76_connac_mcu_set_pm() for MT7663 non-offload mode.
+
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -316,7 +316,16 @@ int mt7615_set_channel(struct mt7615_phy
+ 
+ 	mt7615_mac_reset_counters(phy);
+ 	phy->noise = 0;
+-	phy->chfreq = mt76_rr(dev, MT_CHFREQ(ext_phy));
++	{
++		u32 ch = phy->mt76->chandef.chan->hw_value;
++
++		if (is_mt7663(&dev->mt76) && !mt7615_firmware_offload(dev))
++			mt76_poll_msec(dev, MT_CHFREQ(ext_phy), 0xff, ch, 50);
++		phy->chfreq = mt76_rr(dev, MT_CHFREQ(ext_phy)) & 0xff;
++		if (is_mt7663(&dev->mt76) && !mt7615_firmware_offload(dev) &&
++		    !phy->chfreq)
++			phy->chfreq = ch;
++	}
+ 
+ out:
+ 	mt76_connac_power_save_sched(mphy, &dev->pm);
+--- a/mt7615/mcu.c
++++ b/mt7615/mcu.c
+@@ -733,6 +733,9 @@ out:
+ static int
+ mt7615_mcu_ctrl_pm_state(struct mt7615_dev *dev, int band, int state)
+ {
++	if (is_mt7663(&dev->mt76) && !mt7615_firmware_offload(dev))
++		return 0;
++
+ 	return mt76_connac_mcu_set_pm(&dev->mt76, band, state);
+ }
+ 

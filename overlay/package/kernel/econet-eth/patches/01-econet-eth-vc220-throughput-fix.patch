@@ -1,0 +1,87 @@
+--- a/econet_eth.c
++++ b/econet_eth.c
+@@ -242,7 +242,7 @@
+ 					  false);
+ 	else if (id == 2)
+ 		dev = en75_alloc_gdm_port(&eth->pub, np,
+-					  &eth->regs->port0.regs,
++					  &eth->regs->port1.regs,
+ 					  eth->qdma[1],
+ 					  ETX_FPORT_GDM2,
+ 					  true);
+@@ -393,6 +393,22 @@
+ 	en75_wreg(EN75_PMCR_CONFIG, &regs->switch_regs[MT753X_PMCR_P(6) / 4]);
+ 	en75_wreg(EN75_MFC_CONFIG, &regs->switch_regs[MT753X_MFC / 4]);
+ 
++	/* VC220-G3u v2 stock FE PSE FQFC + IQ reservation + CPORT/GDMA1_LEN */
++	writel(0xa0a00018U, &regs->fe[0x100 / 4]);
++	writel((readl(&regs->fe[0x108 / 4]) & 0xff00ffffU) | 0x00200000U,
++	       &regs->fe[0x108 / 4]);
++	writel((readl(&regs->fe[0x10c / 4]) & 0xffff00ffU) | 0x00004000U,
++	       &regs->fe[0x10c / 4]);
++	writel(0x07d0003cU, &regs->fe[0x514 / 4]);
++	writel(0x74000a02U, &regs->fe[0x540 / 4]);
++
++	/* VC220-G3u v2 stock MT7530 P0-P4 MAC + global switch init */
++	for (i = 0; i <= 4; i++)
++		en75_wreg(0x00056330U, &regs->switch_regs[MT753X_PMCR_P(i) / 4]);
++	en75_wreg(0x00003f27U, &regs->switch_regs[0x30e0 / 4]);
++	en75_wreg(en75_rreg(&regs->switch_regs[0x1fe0 / 4]) | 0x80000000U,
++		  &regs->switch_regs[0x1fe0 / 4]);
++
+ 	return 0;
+ 
+ error:
+--- a/econet_port.c
++++ b/econet_port.c
+@@ -133,7 +133,22 @@
+ 	en75_set_macaddr(port, dev->dev_addr);
+ 	/* TODO: When the PPE is setup, we will want to route
+ 	         evetything to that */
+-	en75_set_gdm_port_fwd_cfg(port, ETX_FPORT_QDMA0_CPU);
++	en75_set_gdm_port_fwd_cfg(port,
++				  port->fport == ETX_FPORT_GDM2 ?
++				  ETX_FPORT_QDMA1_CPU : ETX_FPORT_QDMA0_CPU);
++
++	if (port->fport == ETX_FPORT_GDM2) {
++		/* VC220-G3u v2 PTM -> GDM2 (fe_core.ko): VLAN tag kapalı, CRC strip, kanal 0..7 açık */
++		void __iomem *gdm2 = (void __iomem *)port->regs;
++		struct fwd_cfg fc = en75_rreg(&port->regs->fwd_cfg);
++
++		writel(readl(gdm2 + 0x000) & ~0x2U, gdm2 + 0x000);
++		en75_wreg(en75_rreg(&port->regs->channels_enabled) | 0xffU,
++			  &port->regs->channels_enabled);
++		writel(readl(gdm2 + 0x124) | 0xffU, gdm2 + 0x124);
++		fc.word |= 0x10000U;
++		en75_wreg(fc, &port->regs->fwd_cfg);
++	}
+ 
+ 	return 0;
+ }
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -923,12 +923,21 @@
+ 	set_qregs_qcfg_burst_size(&qcfg, QREGS_QCFG_BURST_SIZE_128_BYTES);
+ 	en75_wreg(qcfg, &qdma->regs->qdma_cfg);
+ 
+-	en75_wreg(0U, &qdma->regs->rx_int_delay);
++	en75_wreg(0U, &qdma->regs->rx_int_delay);
++	en75_wreg(0U, &qdma->regs->tx_meter_cfg);
+ 
+ 	struct qregs_tx_congest_cfg cngst_cfg = {0};
+-	set_qregs_tx_congest_cfg_tail_drop_en(&cngst_cfg, true);
+-	set_qregs_tx_congest_cfg_dei_drop_en(&cngst_cfg, true);
++	set_qregs_tx_congest_cfg_tail_drop_en(&cngst_cfg, false);
++	set_qregs_tx_congest_cfg_dei_drop_en(&cngst_cfg, false);
+ 	en75_wreg(cngst_cfg, &qdma->regs->tx_congest_cfg);
++
++	/* VC220-G3u v2 stock rcS (0xbfb540a4 = 0x1e001300) + genis kuyruk esikleri */
++	en75_wreg(((struct qregs_tx_congest_thr) {
++			.max = 0x1e00,
++			.min = 0x1300,
++		}), &qdma->regs->tx_congest_thr);
++	en75_wreg(0xffff00ffU, &qdma->regs->tx_per_ch_dthr);
++	en75_wreg(0xffff00ffU, &qdma->regs->tx_per_q_dthr);
+ 
+ 	return 0;
+ }

@@ -1,0 +1,6 @@
+src-git packages https://git.openwrt.org/feed/packages.git^ec6a771309d36ce0b7f18f57aa780161a0a46b76
+src-git luci https://git.openwrt.org/project/luci.git^29ddea0666020e78ff9a63f38929b2d5738044be
+# İsteğe bağlı diğer feedler (gerekirse başındaki # işaretini kaldırın):
+# src-git routing https://git.openwrt.org/feed/routing.git
+# src-git telephony https://git.openwrt.org/feed/telephony.git
+# src-git video https://github.com/openwrt/video.git

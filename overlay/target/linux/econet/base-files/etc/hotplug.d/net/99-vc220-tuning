@@ -1,0 +1,11 @@
+#!/bin/sh
+
+if [ "$ACTION" = add ]; then
+	case "$DEVICENAME" in
+		eth0|eth1)
+			[ -w "/sys/class/net/$DEVICENAME/queues/tx-0/byte_queue_limits/limit_min" ] && \
+				echo 32768 > "/sys/class/net/$DEVICENAME/queues/tx-0/byte_queue_limits/limit_min"
+			[ -x /sbin/tc ] && /sbin/tc qdisc replace dev "$DEVICENAME" root fq_codel 2>/dev/null
+			;;
+	esac
+fi
