@@ -1,0 +1,68 @@
+From: EcoNet VC220-G3u <dev@local>
+Subject: [PATCH] file: disable browser caching for UI scripts, styles, JSON and HTML
+
+--- a/file.c
++++ b/file.c
+@@ -336,11 +336,33 @@
+ 	return (char *) blobmsg_data(cl->dispatch.file.hdr[idx]);
+ }
+ 
++static bool uh_file_is_no_cache_path(const char *path)
++{
++	const char *ext;
++
++	if (!path)
++		return false;
++
++	ext = strrchr(path, '.');
++	if (!ext)
++		return false;
++
++	return !strcasecmp(ext, ".js") ||
++	       !strcasecmp(ext, ".css") ||
++	       !strcasecmp(ext, ".json") ||
++	       !strcasecmp(ext, ".html") ||
++	       !strcasecmp(ext, ".htm");
++}
++
+ static void uh_file_response_ok_hdrs(struct client *cl, struct stat *s)
+ {
+ 	char buf[128];
+ 
+-	if (s) {
++	if (cl->dispatch.no_cache) {
++		ustream_printf(cl->us, "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n");
++		ustream_printf(cl->us, "Pragma: no-cache\r\n");
++		ustream_printf(cl->us, "Expires: 0\r\n");
++	} else if (s) {
+ 		ustream_printf(cl->us, "ETag: %s\r\n", uh_file_mktag(s, buf, sizeof(buf)));
+ 		ustream_printf(cl->us, "Last-Modified: %s\r\n",
+ 			       uh_file_unix2date(s->st_mtime, buf, sizeof(buf)));
+@@ -618,6 +640,11 @@
+ 
+ static void uh_file_data(struct client *cl, struct path_info *pi, int fd)
+ {
++	bool saved_no_cache = cl->dispatch.no_cache;
++
++	if (uh_file_is_no_cache_path(pi->name))
++		cl->dispatch.no_cache = true;
++
+ 	/* test preconditions */
+ 	if (!cl->dispatch.no_cache &&
+ 	    (!uh_file_if_modified_since(cl, &pi->stat) ||
+@@ -626,6 +653,7 @@
+ 	     !uh_file_if_unmodified_since(cl, &pi->stat) ||
+ 	     !uh_file_if_none_match(cl, &pi->stat))) {
+ 		ustream_printf(cl->us, "\r\n");
++		cl->dispatch.no_cache = saved_no_cache;
+ 		uh_request_done(cl);
+ 		close(fd);
+ 		return;
+@@ -633,6 +661,7 @@
+ 
+ 	/* write status */
+ 	uh_file_response_200(cl, &pi->stat);
++	cl->dispatch.no_cache = saved_no_cache;
+ 
+ 	ustream_printf(cl->us, "Content-Type: %s\r\n",
+ 			   uh_file_mime_lookup(pi->name));

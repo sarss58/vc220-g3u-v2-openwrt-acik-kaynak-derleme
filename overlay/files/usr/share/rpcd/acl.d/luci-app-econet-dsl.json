@@ -1,0 +1,20 @@
+{
+	"luci-app-econet-dsl": {
+		"description": "Grant access to EcoNet VDSL2 SNR target settings",
+		"read": {
+			"ubus": {
+				"dsl": [ "metrics" ]
+			},
+			"uci": [ "network" ]
+		},
+		"write": {
+			"file": {
+				"/etc/init.d/ecnt_dsl": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "exec" ]
+			},
+			"uci": [ "network" ]
+		}
+	}
+}

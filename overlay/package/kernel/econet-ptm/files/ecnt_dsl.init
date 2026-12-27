@@ -30,9 +30,39 @@ start() {
 
 	if [ -w /proc/ecnt_dsl/cmd ]; then
 		if dsl_wan_enabled; then
+			local snr_target snr_off snr_q9
+			snr_q9=""
+			snr_target=$(uci -q get network.dsl.snr_target)
+			if [ -n "$snr_target" ]; then
+				case "$snr_target" in
+					''|*[!0-9]*)
+						logger -t ecnt_dsl "Gecersiz network.dsl.snr_target='$snr_target' (2-30 tam sayi dB olmali), varsayilan korundu"
+						snr_target=""
+						;;
+					*)
+						if [ "$snr_target" -ge 2 ] && [ "$snr_target" -le 30 ]; then
+							snr_q9=$((snr_target * 512))
+						else
+							logger -t ecnt_dsl "Aralik disi network.dsl.snr_target='$snr_target' (2-30 dB olmali), varsayilan korundu"
+							snr_target=""
+						fi
+						;;
+				esac
+			else
+				snr_off=$(uci -q get network.dsl.ds_snr_offset)
+				if [ -n "$snr_off" ] && [ "$snr_off" != "0" ]; then
+					logger -t ecnt_dsl "Not: network.dsl.ds_snr_offset='$snr_off' goreli ofsettir; mutlak hedef icin network.dsl.snr_target (2-30 dB) kullanin"
+				fi
+			fi
+
+			if [ -n "$snr_q9" ]; then
+				echo "vdsl2 set target_snrm $snr_q9" > /proc/ecnt_dsl/cmd
+			fi
 			echo "kick 160" > /proc/ecnt_dsl/cmd
 			echo "multimode" > /proc/ecnt_dsl/cmd
-			logger -t ecnt_dsl "DMT PHY baslatildi (kick=160, multimode)"
+			# Runtime restart sonrasinda netifd yeniden baslamadigi icin eth1'i yukari al
+			[ -d /sys/class/net/eth1 ] && ip link set eth1 up 2>/dev/null
+			logger -t ecnt_dsl "DMT PHY baslatildi (kick=160, multimode, snr_target=${snr_target:-default}, snr_q9=${snr_q9:-default})"
 		else
 			echo "kick 0" > /proc/ecnt_dsl/cmd
 			logger -t ecnt_dsl "DSL WAN devre disi, DMT kick durduruldu"

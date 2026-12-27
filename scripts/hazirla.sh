@@ -80,7 +80,19 @@ for f in \
     "$OWRT_DIR/target/linux/econet/base-files/etc/uci-defaults/99-vc220-defaults" \
     "$OWRT_DIR/target/linux/econet/base-files/etc/uci-defaults/99-vc220-ppe-fw4" \
     "$OWRT_DIR/target/linux/econet/base-files/lib/upgrade/platform.sh" \
-    "$OWRT_DIR/target/linux/econet/base-files/sbin/en75_chboot"
+    "$OWRT_DIR/target/linux/econet/base-files/sbin/en75_chboot" \
+    "$OWRT_DIR/files/etc/econet-qos-fw4.sh" \
+    "$OWRT_DIR/files/etc/hotplug.d/iface/98-econet-relayd" \
+    "$OWRT_DIR/files/etc/hotplug.d/iface/99-econet-qos" \
+    "$OWRT_DIR/files/etc/hotplug.d/net/99-econet-qos" \
+    "$OWRT_DIR/files/etc/init.d/econet-guard" \
+    "$OWRT_DIR/files/etc/init.d/econet-mode" \
+    "$OWRT_DIR/files/etc/init.d/econet-qos" \
+    "$OWRT_DIR/files/etc/uci-defaults/99-econet-qos-setup" \
+    "$OWRT_DIR/files/etc/uci-defaults/99-econet-wifi-defaults" \
+    "$OWRT_DIR/files/usr/sbin/econet-guard" \
+    "$OWRT_DIR/files/usr/sbin/econet-mode-apply" \
+    "$OWRT_DIR/files/usr/sbin/econet-wifi-scan"
 do
     if [ -f "$f" ]; then
         sed -i 's/\r$//' "$f"

@@ -1,0 +1,22 @@
+{
+	"luci-app-econet-wifi": {
+		"description": "EcoNet sade ve hizli 2.4 GHz / 5 GHz Wi-Fi yonetimi",
+		"read": {
+			"uci": [ "wireless", "econet_mode" ],
+			"ubus": {
+				"uci": [ "get" ],
+				"iwinfo": [ "info", "assoclist", "devices" ],
+				"network.wireless": [ "status" ],
+				"luci-rpc": [ "getHostHints" ]
+			}
+		},
+		"write": {
+			"uci": [ "wireless" ],
+			"ubus": {
+				"uci": [ "set", "commit", "apply", "confirm" ],
+				"network.wireless": [ "up", "down" ],
+				"rc": [ "init" ]
+			}
+		}
+	}
+}

@@ -5,10 +5,20 @@ CONFIG_KERNEL_BUILD_DOMAIN="openwrt"
 CONFIG_KERNEL_BUILD_USER="openwrt"
 CONFIG_LUCI_LANG_tr=y
 CONFIG_PACKAGE_kmod-gpio-button-hotplug=y
+CONFIG_PACKAGE_kmod-sched-fq-pie=y
+CONFIG_PACKAGE_kmod-sched-pie=y
+# CONFIG_PACKAGE_luci-app-sqm is not set
 CONFIG_PACKAGE_luci-i18n-base-tr=y
 CONFIG_PACKAGE_luci-i18n-dsl-tr=y
 CONFIG_PACKAGE_luci-i18n-firewall-tr=y
 CONFIG_PACKAGE_luci-i18n-package-manager-tr=y
 CONFIG_PACKAGE_luci-mod-dsl=y
+CONFIG_PACKAGE_luci-proto-relay=y
+CONFIG_PACKAGE_relayd=y
+# CONFIG_PACKAGE_sqm-scripts is not set
 CONFIG_TARGET_INITRAMFS_COMPRESSION_NONE=y
 CONFIG_TARGET_ROOTFS_INITRAMFS=y
+CONFIG_PACKAGE_ip-tiny=y
+CONFIG_PACKAGE_kmod-ifb=y
+CONFIG_PACKAGE_kmod-sched-cake=y
+CONFIG_PACKAGE_tc-tiny=y

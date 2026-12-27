@@ -1,0 +1,13 @@
+{
+	"admin/network/econet_mode": {
+		"title": "Calisma Modu (DSL/AP/Kopru)",
+		"order": 57,
+		"action": {
+			"type": "view",
+			"path": "network/econet_mode"
+		},
+		"depends": {
+			"acl": [ "luci-app-econet-mode" ]
+		}
+	}
+}

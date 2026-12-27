@@ -1,0 +1,25 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: mt7603: avoid synchronous mac_work self-deadlock on MCU timeout
+
+mt76_set_channel() acquires &dev->mutex before invoking dev->drv->set_channel()
+(mt7603_set_channel). When mt7603_mcu_set_channel() fails (e.g. MCU timeout),
+mt7603_set_channel() calls mt7603_mac_work() synchronously, which immediately
+tries to acquire mutex_lock(&dev->mt76.mutex) -- causing a permanent recursive
+self-deadlock in the caller's process context (hostapd) while holding wiphy_lock,
+freezing rpcd/iw/LuCI in uninterruptible D sleep.
+
+Queue dev->mphy.mac_work via ieee80211_queue_delayed_work(..., 0) instead so
+the watchdog reset runs asynchronously after mt76_set_channel() releases
+&dev->mutex and re-enables tx_worker.
+
+--- a/mt7603/main.c
++++ b/mt7603/main.c
+@@ -193,7 +193,7 @@ out:
+ 	tasklet_enable(&dev->mt76.pre_tbtt_tasklet);
+ 
+ 	if (failed)
+-		mt7603_mac_work(&dev->mphy.mac_work.work);
++		ieee80211_queue_delayed_work(mt76_hw(dev), &dev->mphy.mac_work, 0);
+ 
+ 	return ret;
+ }

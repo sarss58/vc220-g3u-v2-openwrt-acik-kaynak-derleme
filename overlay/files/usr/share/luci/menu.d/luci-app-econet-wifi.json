@@ -1,0 +1,13 @@
+{
+	"admin/network/econet_wifi": {
+		"title": "Hizli Wi-Fi Ayarlari",
+		"order": 44,
+		"action": {
+			"type": "view",
+			"path": "network/econet_wifi"
+		},
+		"depends": {
+			"acl": [ "luci-app-econet-wifi" ]
+		}
+	}
+}

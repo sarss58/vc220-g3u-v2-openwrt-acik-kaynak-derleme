@@ -1,0 +1,13 @@
+{
+	"admin/status/dsl/snr": {
+		"title": "SNR Ayarları",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "status/dsl/snr"
+		},
+		"depends": {
+			"acl": [ "luci-app-econet-dsl" ]
+		}
+	}
+}

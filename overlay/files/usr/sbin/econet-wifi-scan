@@ -1,0 +1,133 @@
+#!/bin/sh
+# EcoNet VC220-G3u v2: Hem 2.4 GHz (phy0) hem 5 GHz (phy1) paralel Wi-Fi tarama yardimcisi
+# Repeater modunda rep_ssid henuz bosken bir radyoda hic arayuz kalmayabilir (orn. default_radio1 kapali).
+# Bu betik arayuzsuz radyo icin gecici station arayuzu (econet_scanN) acar, paralel JSON tarama alir ve siler.
+
+LOCK_FILE="/var/lock/econet-scan.lock"
+TMP_DIR="/tmp/econet_scan.$$"
+CREATED_FILE="$TMP_DIR/created_ifs"
+SCAN_FILE="$TMP_DIR/scan_devs"
+
+cleanup() {
+	if [ -f "$CREATED_FILE" ]; then
+		for ifs in $(cat "$CREATED_FILE" 2>/dev/null); do
+			iw dev "$ifs" del >/dev/null 2>&1 || true
+		done
+	fi
+	rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p /var/lock "$TMP_DIR"
+: > "$CREATED_FILE"
+: > "$SCAN_FILE"
+exec 7>"$LOCK_FILE"
+flock -n 7 || {
+	echo '{"devices":[],"results":[],"busy":true}'
+	exit 0
+}
+
+# Kendi AP/STA MAC adreslerimizi topla ki cihaz taramada kendini listelemesin
+OWN_MACS="$TMP_DIR/own_macs"
+iw dev 2>/dev/null | awk '/addr /{print tolower($2)}' > "$OWN_MACS" || true
+cat /sys/class/net/br-lan/address 2>/dev/null | tr 'A-F' 'a-f' >> "$OWN_MACS" || true
+
+# Mevcut phy -> arayuz eslesmesi (STA oncelikli, yoksa ilk aktif arayuz)
+find_existing_if() {
+	local phy_idx="$1"
+	iw dev 2>/dev/null | awk -v target="phy#${phy_idx}" '
+		/^phy#/{ cur=$1; next }
+		cur==target && /^[[:space:]]*Interface /{ ifn=$2; next }
+		cur==target && /^[[:space:]]*type /{
+			t=$2
+			if (ifn != "") {
+				if (t == "managed") { sta=ifn }
+				else if (first == "") { first=ifn }
+			}
+			ifn=""
+		}
+		END {
+			if (sta != "") print sta;
+			else if (first != "") print first;
+		}
+	'
+}
+
+PIDS=""
+RES_FILES=""
+for phy_idx in 1 0; do
+	[ -d "/sys/class/ieee80211/phy${phy_idx}" ] || continue
+	ifn=$(find_existing_if "$phy_idx")
+	created=0
+	if [ -z "$ifn" ]; then
+		ifn="econet_scan${phy_idx}"
+		iw dev "$ifn" del >/dev/null 2>&1 || true
+		if iw phy "phy${phy_idx}" interface add "$ifn" type station >/dev/null 2>&1; then
+			echo "$ifn" >> "$CREATED_FILE"
+			created=1
+			ip link set dev "$ifn" up >/dev/null 2>&1 || true
+			sleep 1
+		else
+			ifn=""
+		fi
+	fi
+	[ -n "$ifn" ] || continue
+	echo "$ifn" >> "$SCAN_FILE"
+	out="$TMP_DIR/res_${phy_idx}.json"
+	RES_FILES="$RES_FILES $out"
+	(
+		ubus -t 10 call iwinfo scan "{\"device\":\"${ifn}\"}" > "$out" 2>/dev/null || echo '{"results":[]}' > "$out"
+		if [ "$created" = "1" ]; then
+			iw dev "$ifn" del >/dev/null 2>&1 || true
+		fi
+	) 7>&- &
+	PIDS="$PIDS $!"
+done
+
+for p in $PIDS; do
+	wait "$p" 2>/dev/null || true
+done
+
+SCAN_DEVS=$(tr '\n' ' ' < "$SCAN_FILE" 2>/dev/null || true)
+
+# Ciktilarin kendi BSSID'lerimizi filtreleyip tek kompakt JSON'da birlestirilmesi
+ucode -e '
+import { readfile } from "fs";
+let devs = split(trim(ARGV[0] || ""), /\s+/);
+let ownText = readfile(ARGV[1]) || "";
+let own = {};
+for (let m in split(ownText, /\n+/)) {
+	let lm = lc(trim(m));
+	if (length(lm) > 0) own[lm] = true;
+}
+let seen = {};
+let out = [];
+for (let i = 2; i < length(ARGV); i++) {
+	let raw = readfile(ARGV[i]) || "";
+	let parsed;
+	try { parsed = json(raw); } catch (e) { continue; }
+	let arr = (parsed && type(parsed.results) == "array") ? parsed.results : [];
+	for (let net in arr) {
+		if (type(net) != "object") continue;
+		let ssid = net.ssid;
+		if (type(ssid) != "string" || length(ssid) == 0) continue;
+		let bssid = lc(net.bssid || "");
+		if (length(bssid) > 0 && own[bssid]) continue;
+		let key = (length(bssid) > 0 ? bssid : ssid) + "|" + (net.channel || "");
+		let sig = (type(net.signal) == "int" || type(net.signal) == "double") ? net.signal : -100;
+		if (seen[key]) {
+			let ps = (type(seen[key].signal) == "int" || type(seen[key].signal) == "double") ? seen[key].signal : -100;
+			if (sig > ps) seen[key].signal = sig;
+			continue;
+		}
+		seen[key] = net;
+		push(out, net);
+	}
+}
+sort(out, function(a, b) {
+	let sa = (type(a.signal) == "int" || type(a.signal) == "double") ? a.signal : -100;
+	let sb = (type(b.signal) == "int" || type(b.signal) == "double") ? b.signal : -100;
+	return sb - sa;
+});
+printf("%J\n", { devices: filter(devs, d => length(d) > 0), results: out });
+' "$SCAN_DEVS" "$OWN_MACS" $RES_FILES 2>/dev/null || echo '{"devices":[],"results":[]}'

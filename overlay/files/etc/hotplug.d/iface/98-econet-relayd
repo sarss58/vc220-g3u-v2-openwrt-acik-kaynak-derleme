@@ -1,0 +1,278 @@
+#!/bin/sh
+# EcoNet VC220-G3u v2: relayd seffaf kopru modunda guvenli IP, kilitli (flock) DHCP ve port yonetimi
+# - wwan ifup/ifupdate: lan.ipaddr != rep_lan_ip ise ayri yonetim IP'sine gecir (192.168.1.1 cakismasini kapat),
+#   stabridge.ipaddr = wwan IP guncelle, IPv4/IPv6 DHCP'yi kapat, gerekirse tek sefer relayd baslat.
+# - wwan ifdown: kisa kopmalarda (DHCP yenileme / WPA rekey) relayd'yi oldurme;
+#   30 sn icinde geri gelmezse relayd durdurup kurtarma icin IPv4 DHCP (2m) ve rep_lan_ip ac.
+
+[ "$INTERFACE" = "wwan" ] || exit 0
+[ "$(uci -q get econet_mode.device.mode)" = "repeater" ] || exit 0
+[ "$(uci -q get econet_mode.device.rep_bridge_type || echo router)" = "relay" ] || exit 0
+
+case "$ACTION" in
+ifup|ifdown) ;;
+ifupdate)
+	[ "${IFUPDATE_ADDRESSES:-0}" = "1" ] || exit 0
+	;;
+*)
+	exit 0
+	;;
+esac
+
+LOCK_FILE="/var/lock/econet-network.lock"
+RECOVER_FLAG="/tmp/econet_relayd_recover.flag"
+BOUNCE_FLAG="/tmp/econet_relayd_bounce.flag"
+MODE_RECOVER_FLAG="/tmp/econet_mode_recover.flag"
+
+acquire_lock() {
+	local fd="$1"
+	local tries="${2:-20}"
+	local i=0
+	while [ "$i" -lt "$tries" ]; do
+		flock -n "$fd" && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+mkdir -p /var/lock
+exec 9>"$LOCK_FILE"
+acquire_lock 9 20 || exit 0
+
+add_cidr_if_missing() {
+	local ip="$1"
+	[ -n "$ip" ] || ip="192.168.2.1/24"
+	case "$ip" in
+	*/*) echo "$ip" ;;
+	*) echo "${ip}/24" ;;
+	esac
+}
+
+strip_cidr() {
+	echo "$1" | cut -d/ -f1
+}
+
+same_subnet24() {
+	local a b
+	a=$(strip_cidr "$1" | awk -F. 'NF==4 {print $1"."$2"."$3}')
+	b=$(strip_cidr "$2" | awk -F. 'NF==4 {print $1"."$2"."$3}')
+	[ -n "$a" ] && [ "$a" = "$b" ]
+}
+
+bounce_lan_ports() {
+	local p
+	for p in lan1 lan2 lan3 wan; do
+		[ -d "/sys/class/net/$p" ] && ip link set dev "$p" down >/dev/null 2>&1 || true
+	done
+	sleep 1
+	for p in lan1 lan2 lan3 wan; do
+		[ -d "/sys/class/net/$p" ] && ip link set dev "$p" up >/dev/null 2>&1 || true
+	done
+}
+
+get_wwan_ip() {
+	ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null
+}
+
+wake_wwan_arp() {
+	local ip="$1" gw
+	gw=$(ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@.route[0].nexthop' 2>/dev/null)
+	if [ -z "$gw" ] || [ "$gw" = "0.0.0.0" ]; then
+		gw=$(strip_cidr "$ip" | awk -F. 'NF==4 {print $1"."$2"."$3".1"}')
+	fi
+	[ -n "$gw" ] && ( ping -c 1 -W 1 "$gw" >/dev/null 2>&1 || true ) 9>&- &
+}
+
+is_wwan_up() {
+	[ "$(ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)" = "true" ]
+}
+
+get_rep_lan_ip() {
+	add_cidr_if_missing "$(uci -q get econet_mode.device.rep_lan_ip)"
+}
+
+ensure_rep_lan_ip() {
+	local rep_ip cur_ip
+	rep_ip=$(get_rep_lan_ip)
+	cur_ip=$(uci -q get network.lan.ipaddr)
+	if [ "$cur_ip" != "$rep_ip" ]; then
+		uci -q delete network.lan.ipaddr || true
+		uci add_list "network.lan.ipaddr=$rep_ip"
+		return 0
+	fi
+	return 1
+}
+
+set_stabridge_ip() {
+	local ip="$1" cur
+	[ -n "$ip" ] || return 1
+	cur=$(uci -q get network.stabridge.ipaddr)
+	if [ "$cur" != "$ip" ]; then
+		uci set "network.stabridge.ipaddr=$ip"
+		return 0
+	fi
+	return 1
+}
+
+relayd_running_with_ip() {
+	local ip="$1" esc
+	[ -n "$ip" ] || return 1
+	esc=$(printf '%s' "$ip" | sed 's/\./\\./g')
+	ps w 2>/dev/null | grep -Eq "[r]elayd .* -L ${esc}( |$)"
+}
+
+save_orig_leasetime() {
+	local cur_lt
+	[ "$(uci -q get econet_mode.device._orig_leasetime_set)" = "1" ] && return 0
+	cur_lt=$(uci -q get dhcp.lan.leasetime)
+	if [ -n "$cur_lt" ] && [ "$cur_lt" != "2m" ]; then
+		uci set "econet_mode.device._orig_leasetime=$cur_lt"
+		uci set econet_mode.device._orig_leasetime_set='1'
+		uci commit econet_mode
+	elif [ -z "$cur_lt" ]; then
+		uci set econet_mode.device._orig_leasetime='__EMPTY__'
+		uci set econet_mode.device._orig_leasetime_set='1'
+		uci commit econet_mode
+	fi
+}
+
+disable_lan_dhcp() {
+	local changed=0
+	dhcp_was_enabled=0
+	if [ "$(uci -q get dhcp.lan.ignore)" != "1" ]; then
+		uci set dhcp.lan.ignore='1'
+		changed=1
+		dhcp_was_enabled=1
+	fi
+	if [ "$(uci -q get dhcp.lan.ra)" != "disabled" ]; then
+		uci set dhcp.lan.ra='disabled'
+		changed=1
+	fi
+	if [ "$(uci -q get dhcp.lan.dhcpv6)" != "disabled" ]; then
+		uci set dhcp.lan.dhcpv6='disabled'
+		changed=1
+	fi
+	if [ "$changed" = "1" ]; then
+		uci commit dhcp
+		/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+		/etc/init.d/odhcpd reload >/dev/null 2>&1 || true
+		return 0
+	fi
+	return 1
+}
+
+enable_lan_dhcp() {
+	local changed=0
+	if [ "$(uci -q get dhcp.lan.ignore)" = "1" ]; then
+		save_orig_leasetime
+		uci -q delete dhcp.lan.ignore || true
+		uci set dhcp.lan.ra='disabled'
+		uci set dhcp.lan.dhcpv6='disabled'
+		uci set dhcp.lan.leasetime='2m'
+		uci commit dhcp
+		/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+		/etc/init.d/odhcpd reload >/dev/null 2>&1 || true
+		changed=1
+	fi
+	[ "$changed" = "1" ]
+}
+
+case "$ACTION" in
+ifup|ifupdate)
+	is_wwan_up || exit 0
+	wwan_ip=$(get_wwan_ip)
+	[ -n "$wwan_ip" ] || exit 0
+
+	# Bekleyen kurtarma ve eski bounce islerini iptal et
+	rm -f "$RECOVER_FLAG" "$MODE_RECOVER_FLAG" "$BOUNCE_FLAG"
+
+	rep_lan_ip=$(get_rep_lan_ip)
+	if same_subnet24 "$wwan_ip" "$rep_lan_ip"; then
+		logger -t econet-relayd "UYARI: rep_lan_ip ($rep_lan_ip) ile wwan ($wwan_ip) ayni /24 blogunda!"
+	fi
+
+	net_changed=0
+	lan_changed=0
+	if ensure_rep_lan_ip; then
+		lan_changed=1
+		net_changed=1
+	fi
+	if set_stabridge_ip "$wwan_ip"; then
+		net_changed=1
+	fi
+
+	dhcp_was_enabled=0
+	disable_lan_dhcp || true
+
+	if [ "$net_changed" = "1" ]; then
+		uci commit network
+		/etc/init.d/network reload >/dev/null 2>&1 || true
+		sleep 2
+	fi
+
+	relayd_restarted=0
+	if ! relayd_running_with_ip "$wwan_ip"; then
+		/etc/init.d/relayd restart >/dev/null 2>&1 || true
+		relayd_restarted=1
+	fi
+
+	if [ "$ACTION" = "ifup" ] || [ "$relayd_restarted" = "1" ]; then
+		wake_wwan_arp "$wwan_ip"
+	fi
+
+	if [ "$dhcp_was_enabled" = "1" ] || [ "$lan_changed" = "1" ] || { [ "$ACTION" = "ifup" ] && [ "$relayd_restarted" = "1" ]; }; then
+		token="$$.$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
+		echo "$token" > "$BOUNCE_FLAG"
+		(
+			sleep 5
+			mkdir -p /var/lock
+			exec 9>"$LOCK_FILE"
+			acquire_lock 9 20 || exit 0
+			[ -f "$BOUNCE_FLAG" ] || exit 0
+			[ "$(cat "$BOUNCE_FLAG" 2>/dev/null)" = "$token" ] || exit 0
+			[ "$(uci -q get econet_mode.device.mode)" = "repeater" ] || exit 0
+			[ "$(uci -q get econet_mode.device.rep_bridge_type || echo router)" = "relay" ] || exit 0
+			if is_wwan_up; then
+				bounce_lan_ports
+			fi
+			rm -f "$BOUNCE_FLAG"
+		) 9>&- >/dev/null 2>&1 &
+	fi
+
+	logger -t econet-relayd "wwan $ACTION ($wwan_ip): lan_changed=$lan_changed net_changed=$net_changed dhcp_off=$dhcp_was_enabled relayd_r=$relayd_restarted."
+	;;
+ifdown)
+	rm -f "$BOUNCE_FLAG"
+	token="$$.$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
+	echo "$token" > "$RECOVER_FLAG"
+	(
+		sleep 30
+		mkdir -p /var/lock
+		exec 9>"$LOCK_FILE"
+		acquire_lock 9 20 || exit 0
+		[ -f "$RECOVER_FLAG" ] || exit 0
+		[ "$(cat "$RECOVER_FLAG" 2>/dev/null)" = "$token" ] || exit 0
+		[ "$(uci -q get econet_mode.device.mode)" = "repeater" ] || exit 0
+		[ "$(uci -q get econet_mode.device.rep_bridge_type || echo router)" = "relay" ] || exit 0
+		if ! is_wwan_up; then
+			/etc/init.d/relayd stop >/dev/null 2>&1 || true
+			need_bounce=0
+			if ensure_rep_lan_ip; then
+				uci commit network
+				/etc/init.d/network reload >/dev/null 2>&1 || true
+				sleep 1
+				need_bounce=1
+			fi
+			if enable_lan_dhcp; then
+				need_bounce=1
+			fi
+			if [ "$need_bounce" = "1" ]; then
+				bounce_lan_ports
+			fi
+			logger -t econet-relayd "wwan 30 sn icinde gelmedi: relayd durduruldu, kurtarma IP/DHCP (2m) acildi (bounce=$need_bounce)."
+		fi
+		rm -f "$RECOVER_FLAG"
+	) 9>&- >/dev/null 2>&1 &
+	;;
+esac

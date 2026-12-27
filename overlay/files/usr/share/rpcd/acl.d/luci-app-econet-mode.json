@@ -1,0 +1,55 @@
+{
+	"luci-app-econet-mode": {
+		"description": "EcoNet DSL, AP ve Kablosuz Kopru (Wi-Fi Tekrarlayici) yonetimi",
+		"read": {
+			"uci": [
+				"econet_mode",
+				"network",
+				"dhcp",
+				"econet_qos",
+				"wireless",
+				"firewall"
+			],
+			"ubus": {
+				"uci": [
+					"get"
+				],
+				"iwinfo": [
+					"devices",
+					"info",
+					"scan"
+				],
+				"network.wireless": [
+					"status"
+				],
+				"network.interface.wwan": [
+					"status"
+				],
+				"file": [
+					"exec"
+				]
+			},
+			"file": {
+				"/usr/sbin/econet-wifi-scan": [
+					"exec"
+				]
+			}
+		},
+		"write": {
+			"uci": [
+				"econet_mode"
+			],
+			"ubus": {
+				"rc": [
+					"init"
+				],
+				"uci": [
+					"set",
+					"commit",
+					"apply",
+					"confirm"
+				]
+			}
+		}
+	}
+}

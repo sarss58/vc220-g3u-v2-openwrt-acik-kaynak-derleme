@@ -11,11 +11,12 @@ Bu depo, **TP-Link VC220-G3u v2** (EcoNet EN751221) için sıfırdan temiz **Ope
 ## Donanım ve İmaj Özellikleri
 
 - **SoC / Donanım:** EcoNet EN751221 (`VC220-G3u v2 00000001`), 128 MB RAM / 128 MB SPI-NAND
-- **Çekirdek & OpenWrt:** Linux `6.18.39` (baz OpenWrt commit: `ba9f212b567ee1cda360ba1fdb98629862ec974b`)
-- **Ağ & Hızlandırma:** MT7530 4-port DSA (`lan1`, `lan2`, `lan3`, `wan`), QDMA verim düzeltmeleri ve donanımsal PPE HWNAT / `fw4` VLAN offload
-- **DSL:** VDSL2 PTM + ADSL2+ (`ecnt_dmt_612` + `econet_ptm`) ve LuCI **Durum → xDSL** için canlı hat değerleri (`rpcd` `dsl.uc`)
-- **Kablosuz (Wi-Fi):** 2.4 GHz (`MT7603E`) & 5 GHz (`MT7663`), ROM kalibrasyon + LED sürücüsü
-- **Paketler & Sistem:** Türkçe LuCI, SQM (`luci-app-sqm`), USB depolama (`vfat`/`ext4`), USB yazıcı sunucusu (`p910nd` + `luci-app-p910nd`), ayarları koruyan Dual-Boot `sysupgrade` (`tclinux_2` / `ubi`) ve stok yazılıma dönüş (`en75_chboot factory && reboot`)
+- **Çekirdek & OpenWrt:** Linux `6.18.39` (baz OpenWrt commit: `ba9f212b567ee1cda360ba1fdb98629862ec974b`) — **V3.7.3** (28.12.2026)
+- **Ağ, Hızlandırma & QoS:** MT7530 4-port DSA (`lan1`, `lan2`, `lan3`, `wan`), QDMA verim düzeltmeleri, donanımsal PPE HWNAT / `fw4` VLAN offload, asimetrik hibrit QoS (`07-econet-eth-qos-hybrid.patch`, `08-econet-eth-qdma-aqm.patch`, `CAKE` + `QDMA0` AQM + Wi-Fi `TBF/fq_codel`)
+- **DSL:** VDSL2 PTM + ADSL2+ (`ecnt_dmt_612` + `econet_ptm`), sıfır-`dmesg` ek istatistikler (`xTU-C Vendor ID`, `Bitswap`, `RA Mode`, `INP`, `FECS`, `LOSS`), **`Durum → xDSL → SNR Ayarları`** sekmesi (`Q9 = dB × 512`, `multimode` öncesi, `restart` sonrası `eth1 up`) ve canlı `rpcd` `dsl.uc`
+- **Kablosuz (Wi-Fi) & Kararlılık:** 2.4 GHz (`MT7603E`, `904` deadlock + `905` `Beacon stuck` / `skb` sızıntı düzeltmesi) & 5 GHz (`MT7663`, DFS dışı `36–48`), tek tıkla `DSL / AP / Kablosuz Köprü` (`Router/NAT` + `relayd`), paralel çift bant tarama (`econet-wifi-scan`), `Hızlı Wi-Fi Ayarları` ve `econet-guard`
+- **SPI-NAND & Arayüz:** 2020 parti `ESMT F50L1G41A` (`0xc8:0x21`) + `en75_bmt` ayrık OOB desteği (`922-mtd-spinand-esmt-add-f50l1g41a.patch`), reset butonu uyumluluk düzeltmesi (`gpio0 0`), `uhttpd` statik dosya `no-cache` (`900-nocache-static-ui.patch`) ve `view.ut` önbellek kırma
+- **Paketler & Sistem:** Türkçe LuCI, USB depolama (`vfat`/`ext4`), USB yazıcı sunucusu (`p910nd` + `luci-app-p910nd`), ayarları koruyan Dual-Boot `sysupgrade` (`tclinux_2` / `ubi`) ve stok yazılıma dönüş (`en75_chboot factory && reboot`)
 
 ---
 

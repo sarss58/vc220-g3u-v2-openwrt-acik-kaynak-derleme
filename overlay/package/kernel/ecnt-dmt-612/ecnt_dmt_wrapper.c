@@ -36,6 +36,11 @@
 /* tc3162_dmt.ko içindeki yeniden adlandırılmış giriş/çıkış noktaları */
 extern int ecnt_dmt_core_init(void);
 extern void ecnt_dmt_core_exit(void);
+/* Doğrudan metrik okuması için tc3162_dmt.ko sembolleri (prepare_dmt_obj.sh) */
+extern u8 aoc_us_bitswap;
+extern u8 aoc_ds_bitswap;
+extern void *ecnt_dmt_ghs_ctx_ptr;
+extern void *ecnt_dmt_vdsl2_ctx_ptr;
 
 struct ecnt_dsl_ops;
 struct ecnt_vdsl_ops;
@@ -1015,10 +1020,79 @@ static inline u32 ecnt_f32_ms_to_us(u32 bits)
 	return (u32)((num + (1ULL << (rshift - 1))) >> rshift);
 }
 
+/* IEEE-754 tek duyarlıklı float değerini FPU kullanmadan 0,01 birime çevirir */
+static inline u32 ecnt_f32_to_hundredths(u32 bits)
+{
+	int exp, rshift;
+	u32 mant;
+	u64 num;
+
+	if (!bits || (bits & 0x80000000U))
+		return 0;
+
+	exp = (int)((bits >> 23) & 0xffU) - 127;
+	if (exp < -7 || exp > 16)
+		return 0;
+
+	mant = 0x800000U | (bits & 0x7fffffU);
+	num = (u64)mant * 100ULL;
+	rshift = 23 - exp;
+	return (u32)((num + (1ULL << (rshift - 1))) >> rshift);
+}
+
+/* tc3162_dmt.ko GhsCmdShowVendorId (0..24) tablosu */
+static const char *ecnt_xtuc_vendor_name(u8 idx)
+{
+	static const char * const names[25] = {
+		[0]  = "TC",
+		[1]  = "ALCATEL",
+		[2]  = "ALCATEL",
+		[3]  = "GSPAN",
+		[4]  = "GSPAN",
+		[5]  = "GSPAN",
+		[6]  = "TI",
+		[7]  = "ADI",
+		[8]  = "INFINEON",
+		[9]  = "INFINEON VDSL2",
+		[10] = "CATENA",
+		[11] = "BRCM",
+		[12] = "",
+		[13] = "CTLM",
+		[14] = "CTLM",
+		[15] = "CTLM",
+		[16] = "ST",
+		[17] = "",
+		[18] = "IKANOS",
+		[19] = "CNXT VDSL2",
+		[20] = "TC NEW",
+		[21] = "TRID",
+		[22] = "HISI",
+		[23] = "META",
+		[24] = "HUAW",
+	};
+
+	if (idx >= ARRAY_SIZE(names))
+		return "";
+	return names[idx];
+}
+
+/* tc3162_dmt.ko Vdsl2OMsg1Parse (o_msg1 + 6) RA_MODE eşlemesi */
+static const char *ecnt_ra_mode_name(u8 ra_raw)
+{
+	switch (ra_raw) {
+	case 1:  return "MANUAL";
+	case 2:  return "AT_INIT";
+	case 3:  return "DYNAMIC";
+	case 4:  return "DS SOS/SRA";
+	default: return "";
+	}
+}
+
 static int ecnt_dsl_metrics_show(struct seq_file *m, void *v)
 {
 	struct ecnt_dsl_ops *ops = g_adsl_ops;
 	u8 *qbuf;
+	const u8 *ghs_ctx, *vdsl2_ctx;
 	u8 link_state = 0, link_annex = 0, mode_id = 0, defect_id = 5, chan_mode = 0;
 	u8 fw14 = 0, fw14_b = 0, fw15 = 0, fw15_b = 0;
 	u8 fw16 = 0, fw16_b = 0, fw1a = 0, fw1a_b = 0, fw1d = 0;
@@ -1037,6 +1111,12 @@ static int ecnt_dsl_metrics_show(struct seq_file *m, void *v)
 	u8 profile_idx = 0xff, trellis_ds = 0, trellis_us = 0;
 	u8 actsnr_ds = 0, actsnr_us = 0;
 	u16 upbokle_10 = 0, actualce = 0;
+	u8 bitswap_ds = 0, bitswap_us = 0, xtuc_vendor_idx = 0xff, ra_mode_raw = 0;
+	u8 inp_ds_valid = 0, inp_us_valid = 0, mgcnt_valid = 0;
+	u32 inp_ds_h = 0, inp_us_h = 0;
+	u32 fecs_near = 0, fecs_far = 0, los_near = 0, los_far = 0;
+	const char *xtuc_vendor = "";
+	const char *ra_mode_ds = "";
 	s64 showtime_start, now_sec, uptime = 0;
 
 	if (!ops || !ops->query) {
@@ -1066,6 +1146,14 @@ static int ecnt_dsl_metrics_show(struct seq_file *m, void *v)
 	rate_us_intl = qbuf_u32(qbuf, 12);
 
 	now_sec = ktime_get_boottime_seconds();
+	bitswap_ds = READ_ONCE(aoc_ds_bitswap) ? 1 : 0;
+	bitswap_us = READ_ONCE(aoc_us_bitswap) ? 1 : 0;
+	ghs_ctx = READ_ONCE(ecnt_dmt_ghs_ctx_ptr);
+	if (link_state == 0x20 && ghs_ctx) {
+		xtuc_vendor_idx = ghs_ctx[849];
+		xtuc_vendor = ecnt_xtuc_vendor_name(xtuc_vendor_idx);
+	}
+
 	if (link_state == 0x20) {
 		showtime_start = atomic64_read(&g_dsl_showtime_start);
 		if (showtime_start < 0) {
@@ -1151,6 +1239,41 @@ static int ecnt_dsl_metrics_show(struct seq_file *m, void *v)
 			actsnr_ds   = qbuf[6];
 			actsnr_us   = qbuf[7];
 			actualce    = qbuf_u16(qbuf, 8);
+
+			/* tc3162_dmt.ko içinden sıfır-dmesg doğrudan VDSL2 metrikleri:
+			 * o_msg1+6 = RA_MODE, pms_rx=27688, pms_tx=27448 (INP +96/+100),
+			 * mgcnt aktif sayaçları: fecs_near=26992, los_near=27004,
+			 * fecs_far=27228, los_far=27240. */
+			vdsl2_ctx = READ_ONCE(ecnt_dmt_vdsl2_ctx_ptr);
+			if (vdsl2_ctx) {
+				const u8 *pms_rx = vdsl2_ctx + 27688;
+				const u8 *pms_tx = vdsl2_ctx + 27448;
+
+				ra_mode_raw = vdsl2_ctx[11006 + 6];
+				ra_mode_ds = ecnt_ra_mode_name(ra_mode_raw);
+
+				if (pms_rx[132] == 1) {
+					inp_ds_h = ecnt_f32_to_hundredths(qbuf_u32(pms_rx, 96));
+					inp_ds_valid = 1;
+				} else if (pms_rx[133] == 1) {
+					inp_ds_h = ecnt_f32_to_hundredths(qbuf_u32(pms_rx, 100));
+					inp_ds_valid = 1;
+				}
+
+				if (pms_tx[132] == 1) {
+					inp_us_h = ecnt_f32_to_hundredths(qbuf_u32(pms_tx, 96));
+					inp_us_valid = 1;
+				} else if (pms_tx[133] == 1) {
+					inp_us_h = ecnt_f32_to_hundredths(qbuf_u32(pms_tx, 100));
+					inp_us_valid = 1;
+				}
+
+				fecs_near = qbuf_u32(vdsl2_ctx, 26992);
+				los_near  = qbuf_u32(vdsl2_ctx, 27004);
+				fecs_far  = qbuf_u32(vdsl2_ctx, 27228);
+				los_far   = qbuf_u32(vdsl2_ctx, 27240);
+				mgcnt_valid = 1;
+			}
 		}
 	} else {
 		atomic64_set(&g_dsl_showtime_start, -1);
@@ -1215,6 +1338,21 @@ static int ecnt_dsl_metrics_show(struct seq_file *m, void *v)
 	seq_printf(m, "actsnr_ds: %u\n", actsnr_ds);
 	seq_printf(m, "actsnr_us: %u\n", actsnr_us);
 	seq_printf(m, "actualce: %u\n", actualce);
+	seq_printf(m, "bitswap_ds: %u\n", bitswap_ds);
+	seq_printf(m, "bitswap_us: %u\n", bitswap_us);
+	seq_printf(m, "xtuc_vendor_idx: %u\n", xtuc_vendor_idx);
+	seq_printf(m, "xtuc_vendor: %s\n", xtuc_vendor);
+	seq_printf(m, "ra_mode_ds_raw: %u\n", ra_mode_raw);
+	seq_printf(m, "ra_mode_ds: %s\n", ra_mode_ds);
+	seq_printf(m, "inp_ds_valid: %u\n", inp_ds_valid);
+	seq_printf(m, "inp_ds_h: %u\n", inp_ds_h);
+	seq_printf(m, "inp_us_valid: %u\n", inp_us_valid);
+	seq_printf(m, "inp_us_h: %u\n", inp_us_h);
+	seq_printf(m, "mgcnt_valid: %u\n", mgcnt_valid);
+	seq_printf(m, "fecs_near: %u\n", fecs_near);
+	seq_printf(m, "fecs_far: %u\n", fecs_far);
+	seq_printf(m, "los_near: %u\n", los_near);
+	seq_printf(m, "los_far: %u\n", los_far);
 	return 0;
 }
 

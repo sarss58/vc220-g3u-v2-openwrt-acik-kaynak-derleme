@@ -1,0 +1,11 @@
+#!/bin/sh /etc/rc.common
+START=98
+USE_PROCD=1
+
+start_service() {
+	return 0
+}
+
+reload_service() {
+	/usr/sbin/econet-mode-apply async
+}

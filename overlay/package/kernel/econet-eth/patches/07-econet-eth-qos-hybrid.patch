@@ -1,0 +1,807 @@
+diff -Naur a/econet_eth.h b/econet_eth.h
+--- a/econet_eth.h	2026-12-14 03:12:56.082906612 +0300
++++ b/econet_eth.h	2026-12-14 03:13:24.562899279 +0300
+@@ -14,6 +14,9 @@
+ 
+ struct en75_debug;
+ struct en75_ppe;
++struct en75_qdma;
++struct tc_tbf_qopt_offload;
++struct tc_ets_qopt_offload;
+ 
+ struct en75_soc_data {
+ 	bool dscp_byte_swap;
+@@ -143,6 +146,7 @@
+ };
+ 
+ struct en75_debug_qdma_conf {
++	struct en75_qdma			*qdma;
+ 	struct qregs __iomem			*regs;
+ 	struct fwdesc				*hwf_desc;
+ 	struct en75_debug_qdma_chain_conf	chains[QDMA_NUM_CHAINS];
+@@ -209,6 +213,19 @@
+ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
+ 		   union desc_msg *msg, int qid);
+ 
++int en75_qdma_set_ch_qos(struct en75_qdma *qdma, u8 ch, u8 mode,
++			 const u8 weights[EN75_NUM_QUEUES]);
++int en75_qdma_set_tx_ratelimit(struct en75_qdma *qdma, u8 ch,
++			       u32 rate_kbps, u8 bucket_scale);
++void en75_qdma_get_qos_state(struct en75_qdma *qdma, u8 *mode,
++			     u8 weights[EN75_NUM_QUEUES],
++			     u32 *rate_kbps, u8 *burst_scale);
++int en75_qdma_setup_tc_tbf(struct en75_qdma *qdma, u8 ch,
++			   struct tc_tbf_qopt_offload *qopt);
++int en75_qdma_setup_tc_ets(struct en75_qdma *qdma, u8 ch,
++			   struct tc_ets_qopt_offload *qopt);
++const char *en75_qdma_qos_mode_str(u8 mode);
++
+ 
+ struct net_device *en75_alloc_gdm_port(struct en75_eth *eth,
+ 				       struct device_node *np,
+diff -Naur a/econet_eth_debug.c b/econet_eth_debug.c
+--- a/econet_eth_debug.c	2026-12-14 03:12:56.082906612 +0300
++++ b/econet_eth_debug.c	2026-12-14 03:13:24.562899279 +0300
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <linux/debugfs.h>
+ #include <linux/seq_file.h>
++#include <linux/uaccess.h>
++#include <linux/string.h>
+ 
+ #include "econet_eth.h"
+ #include "qdma_desc.h"
+@@ -20,6 +22,7 @@
+ 	struct dentry *fwdescs;
+ 	struct dentry *regs;
+ 	struct dentry *interrupts;
++	struct dentry *qos;
+ };
+ 
+ struct en75_debug {
+@@ -527,6 +530,118 @@
+ 	.release = single_release,
+ };
+ 
++
++static int en75_qdma_qos_show(struct seq_file *m, void *v)
++{
++	struct en75_qdma_debug *debug = m->private;
++	struct en75_qdma *qdma = debug->config->qdma;
++	struct qregs __iomem *regs = debug->config->regs;
++	u8 mode, weights[EN75_NUM_QUEUES], scale;
++	u32 rate_kbps;
++
++	if (!qdma)
++		return -ENODEV;
++
++	en75_qdma_get_qos_state(qdma, &mode, weights, &rate_kbps, &scale);
++
++	seq_printf(m, "rate_kbps      : %u\n", rate_kbps);
++	seq_printf(m, "burst_scale    : %u\n", scale);
++	seq_printf(m, "qos_mode       : %s (%u)\n", en75_qdma_qos_mode_str(mode), mode);
++	seq_printf(m, "wrr_weights    : %u %u %u %u %u %u %u %u\n",
++		   weights[0], weights[1], weights[2], weights[3],
++		   weights[4], weights[5], weights[6], weights[7]);
++	seq_printf(m, "wrr_mode       : 0x%08x\n", en75_word(en75_rreg(&regs->wrr_mode)));
++	seq_printf(m, "tx_limit_cfg   : 0x%08x\n", en75_rreg(&regs->tx_limit_cfg));
++	seq_printf(m, "ch_lim_en      : 0x%08x\n", en75_rreg(&regs->ch_lim_en));
++	seq_printf(m, "ch_qmode0      : 0x%08x\n", en75_rreg(&regs->ch_qmode[0]));
++	seq_printf(m, "hwf_desc_free  : %u\n", en75_rreg(&regs->debug.hwf_desc_free));
++	seq_printf(m, "hwf_buf_used   : %u\n", en75_rreg(&regs->debug.hwd_buf_used));
++	return 0;
++}
++
++static int en75_qos_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, en75_qdma_qos_show, inode->i_private);
++}
++
++static ssize_t en75_qos_write(struct file *file, const char __user *ubuf,
++			      size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct en75_qdma_debug *debug = m->private;
++	struct en75_qdma *qdma = debug->config->qdma;
++	char buf[128];
++	char *p, *cmd;
++	u32 rate = 0, scale = 1;
++	int err = 0;
++
++	if (!qdma)
++		return -ENODEV;
++	if (count == 0 || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	p = strim(buf);
++	cmd = strsep(&p, " \t");
++	if (!cmd || !*cmd)
++		return -EINVAL;
++
++	if (!strcmp(cmd, "off")) {
++		err = en75_qdma_set_tx_ratelimit(qdma, 0, 0, 1);
++	} else if (!strcmp(cmd, "rate")) {
++		char *tok = strsep(&p, " \t");
++
++		if (!tok || kstrtou32(tok, 10, &rate))
++			return -EINVAL;
++		if (p) {
++			tok = strsep(&p, " \t");
++			if (tok && *tok && kstrtou32(tok, 10, &scale))
++				return -EINVAL;
++		}
++		err = en75_qdma_set_tx_ratelimit(qdma, 0, rate, (u8)scale);
++	} else if (!strcmp(cmd, "mode")) {
++		char *mstr = strsep(&p, " \t");
++		u8 weights[EN75_NUM_QUEUES];
++		u8 cur_mode;
++		int m_id = -1, i;
++
++		if (!mstr)
++			return -EINVAL;
++		for (i = 0; i <= EN75_QOS_SPWRR2; i++) {
++			if (!strcmp(mstr, en75_qdma_qos_mode_str(i))) {
++				m_id = i;
++				break;
++			}
++		}
++		if (m_id < 0)
++			return -EINVAL;
++		en75_qdma_get_qos_state(qdma, &cur_mode, weights, NULL, NULL);
++		for (i = 0; i < EN75_NUM_QUEUES && p; i++) {
++			char *wt = strsep(&p, " \t");
++			u8 wv;
++
++			if (wt && *wt && !kstrtou8(wt, 10, &wv))
++				weights[i] = wv;
++		}
++		err = en75_qdma_set_ch_qos(qdma, 0, (u8)m_id, weights);
++	} else {
++		return -EINVAL;
++	}
++
++	return err ? err : count;
++}
++
++static const struct file_operations en75_qos_fops = {
++	.owner   = THIS_MODULE,
++	.open    = en75_qos_open,
++	.read    = seq_read,
++	.write   = en75_qos_write,
++	.llseek  = seq_lseek,
++	.release = single_release,
++};
++
+ static int en75_init_qdma(struct en75_qdma_debug *qdma_debug)
+ {
+ 	struct en75_debug_qdma_conf *config = qdma_debug->config;
+@@ -570,6 +685,9 @@
+ 	qdma_debug->interrupts = debugfs_create_file("interrupts", 0444,
+ 						     qdma_debug->dir, qdma_debug,
+ 						     &en75_interrupts_fops);
++	qdma_debug->qos = debugfs_create_file("qos", 0644,
++					      qdma_debug->dir, qdma_debug,
++					      &en75_qos_fops);
+ 	return 0;
+ }
+ 
+diff -Naur a/econet_port.c b/econet_port.c
+--- a/econet_port.c	2026-12-14 03:12:56.082906612 +0300
++++ b/econet_port.c	2026-12-14 03:13:24.562899279 +0300
+@@ -13,6 +13,12 @@
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
+ #include <linux/of_net.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/if_vlan.h>
++#include <net/dsfield.h>
++#include <net/pkt_cls.h>
++#include <linux/unaligned.h>
+ 
+ #include "econet_eth.h"
+ #include "econet_ppe.h"
+@@ -271,6 +277,131 @@
+ #endif
+ }
+ 
++
++static u8 en75_dscp_to_hw_qid(u8 dscp)
++{
++	switch (dscp) {
++	case 46: /* EF: VoIP RTP */
++	case 48: /* CS6: Kontrol / Yonlendirme / DNS */
++	case 56: /* CS7 */
++		return 7;
++	case 44: /* Voice-Admit */
++	case 40: /* CS5 */
++	case 38: /* AF43 */
++	case 36: /* AF42 */
++	case 34: /* AF41 */
++	case 32: /* CS4: Oyun / Gorusme */
++		return 6;
++	case 30: /* AF33 */
++	case 28: /* AF32 */
++	case 26: /* AF31 */
++	case 24: /* CS3: SSH / Yuksek Onem */
++		return 5;
++	case 22: /* AF23 */
++	case 20: /* AF22 */
++	case 18: /* AF21 */
++	case 16: /* CS2: Interaktif Web */
++		return 4;
++	case 14: /* AF13 */
++	case 12: /* AF12 */
++	case 10: /* AF11 */
++		return 2;
++	case 8:  /* CS1 */
++	case 1:  /* LE */
++		return 0;
++	default: /* CS0 / DF */
++		return 1;
++	}
++}
++
++static u8 en75_skb_to_hw_qid(const struct sk_buff *skb)
++{
++	unsigned int headlen = skb_headlen(skb);
++	unsigned int off = ETH_HLEN;
++	__be16 proto;
++	u32 prio;
++	int i;
++
++	/* Harici nftables/mark zorlamasi: 0xa000..0xa700 -> dogrudan QID 0..7 */
++	if ((skb->mark & 0xf000U) == 0xa000U)
++		return (skb->mark >> 8) & 0x7U;
++
++	prio = skb->priority;
++	if ((prio >> 16) == 1 && (prio & 0xffffU) >= 1 && (prio & 0xffffU) <= EN75_NUM_QUEUES)
++		return (u8)(EN75_NUM_QUEUES - (prio & 0xffffU));
++	if (prio >= 1 && prio <= EN75_NUM_QUEUES)
++		return (u8)(prio - 1);
++
++	if (headlen < ETH_HLEN)
++		return 1;
++
++	/* DSA (lan1@eth0) veya duz IP paketlerinde L3 basligi doğrudan network_header uzerinden oku */
++	if (skb->protocol == htons(ETH_P_IP) || skb->protocol == htons(ETH_P_IPV6)) {
++		int nh = skb_network_offset(skb);
++
++		if (nh >= ETH_HLEN) {
++			if (skb->protocol == htons(ETH_P_IP) &&
++			    (unsigned int)nh + sizeof(struct iphdr) <= headlen) {
++				const struct iphdr *iph = (const struct iphdr *)(skb->data + nh);
++
++				if (iph->version == 4)
++					return en75_dscp_to_hw_qid(iph->tos >> 2);
++			} else if (skb->protocol == htons(ETH_P_IPV6) &&
++				   (unsigned int)nh + sizeof(struct ipv6hdr) <= headlen) {
++				const struct ipv6hdr *ip6h = (const struct ipv6hdr *)(skb->data + nh);
++
++				if (ip6h->version == 6)
++					return en75_dscp_to_hw_qid(ipv6_get_dsfield(ip6h) >> 2);
++			}
++		}
++	}
++
++	proto = eth_hdr(skb)->h_proto;
++	/* Inline 4B MTK DSA etiketi varsa (EtherType < 0x0600) atla */
++	if (ntohs(proto) < 0x0600U && off + 4 <= headlen) {
++		proto = get_unaligned((const __be16 *)(skb->data + off + 2));
++		off += 4;
++	}
++	for (i = 0; i < 2 && (proto == htons(ETH_P_8021Q) || proto == htons(ETH_P_8021AD)); i++) {
++		if (off + VLAN_HLEN > headlen)
++			return 1;
++		proto = get_unaligned((const __be16 *)(skb->data + off + 2));
++		off += VLAN_HLEN;
++	}
++
++	if (proto == htons(ETH_P_PPP_DISC) || proto == htons(ETH_P_ARP))
++		return 7;
++
++	if (proto == htons(ETH_P_PPP_SES)) {
++		u16 ppp_proto;
++
++		if (off + 8 > headlen)
++			return 1;
++		ppp_proto = get_unaligned_be16(skb->data + off + 6);
++		off += 8;
++		if (ppp_proto == 0x0021)
++			proto = htons(ETH_P_IP);
++		else if (ppp_proto == 0x0057)
++			proto = htons(ETH_P_IPV6);
++		else
++			return 7; /* LCP / IPCP / kontrol paketleri SP Q7 */
++	}
++
++	if (proto == htons(ETH_P_IP) && off + sizeof(struct iphdr) <= headlen) {
++		const struct iphdr *iph = (const struct iphdr *)(skb->data + off);
++
++		if (iph->version == 4)
++			return en75_dscp_to_hw_qid(iph->tos >> 2);
++	} else if (proto == htons(ETH_P_IPV6) && off + sizeof(struct ipv6hdr) <= headlen) {
++		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)(skb->data + off);
++
++		if (ip6h->version == 6)
++			return en75_dscp_to_hw_qid(ipv6_get_dsfield(ip6h) >> 2);
++	}
++
++	return 1;
++}
++
+ static netdev_tx_t en75_dev_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	struct en75_gdm_port *port = netdev_priv(dev);
+@@ -289,13 +420,12 @@
+ 		qid = 0;
+ 		skb_set_queue_mapping(skb, 0);
+ 	}
+-	if (port->fport == ETX_FPORT_GDM2) {
+-		/* Stok mt7510_ptm_tx: bearer 0 -> channel 0, queue 0..7 */
++	{
++		u8 hw_qid = en75_skb_to_hw_qid(skb);
++
++		/* Kanal 0 icinde DSCP/mark ile secilen 8 donanim kuyrugu (Q0..Q7) kullan */
+ 		set_etx_channel(&msg.etx, 0);
+-		set_etx_queue(&msg.etx, qid % EN75_NUM_QUEUES);
+-	} else {
+-		set_etx_channel(&msg.etx, qid / EN75_NUM_QUEUES);
+-		set_etx_queue(&msg.etx, qid % EN75_NUM_QUEUES);
++		set_etx_queue(&msg.etx, hw_qid);
+ 	}
+ 	set_etx_fport(&msg.etx, port->fport);
+ 
+@@ -503,7 +633,14 @@
+ {
+ 	struct en75_gdm_port *port = netdev_priv(dev);
+ 
+-	return en75_ppe_setup_tc(port->eth->ppe, dev, type, type_data);
++	switch (type) {
++	case TC_SETUP_QDISC_TBF:
++		return en75_qdma_setup_tc_tbf(port->qdma, 0, type_data);
++	case TC_SETUP_QDISC_ETS:
++		return en75_qdma_setup_tc_ets(port->qdma, 0, type_data);
++	default:
++		return en75_ppe_setup_tc(port->eth->ppe, dev, type, type_data);
++	}
+ }
+ 
+ static const struct net_device_ops en75_netdev_ops = {
+diff -Naur a/econet_ppe.c b/econet_ppe.c
+--- a/econet_ppe.c	2026-12-14 03:12:56.082906612 +0300
++++ b/econet_ppe.c	2026-12-14 03:13:24.558899281 +0300
+@@ -34,6 +34,20 @@
+ module_param(ppe_wan_dp, uint, 0644);
+ MODULE_PARM_DESC(ppe_wan_dp, "WAN cikis PSE portu (2=GDM2, 6=QDMA1_HWF)");
+ 
++/* LAN (GDM1) hedef PSE portu: 1=GDM1 (varsayilan), 3=QDMA0_HWF */
++static unsigned int ppe_lan_dp = ETX_FPORT_GDM1;
++module_param(ppe_lan_dp, uint, 0644);
++MODULE_PARM_DESC(ppe_lan_dp, "LAN cikis PSE portu (1=GDM1, 3=QDMA0_HWF)");
++
++/* HWNAT akislari icin QDMA kuyruk kimligi (0..7; varsayilan 1 -> CPU SP Q4..Q7 alti) */
++static unsigned int ppe_wan_qid = 1;
++module_param(ppe_wan_qid, uint, 0644);
++MODULE_PARM_DESC(ppe_wan_qid, "WAN HWF varsayilan QDMA kuyrugu (0..7, varsayilan 1)");
++
++static unsigned int ppe_lan_qid = 1;
++module_param(ppe_lan_qid, uint, 0644);
++MODULE_PARM_DESC(ppe_lan_qid, "LAN HWF varsayilan QDMA kuyrugu (0..7, varsayilan 1)");
++
+ /* Bind esigi (paket/saniye) */
+ static unsigned int ppe_bind_rate = 3;
+ module_param(ppe_bind_rate, uint, 0444);
+@@ -568,7 +582,7 @@
+ #endif
+ 
+ 	if (odev == ppe->ports[0]) {
+-		dp = ETX_FPORT_GDM1;
++		dp = ppe_lan_dp;
+ 	} else if (odev == ppe->ports[1]) {
+ 		dp = ppe_wan_dp;
+ 	} else {
+@@ -583,6 +597,16 @@
+ 	      FIELD_PREP(EN75_FOE_IB2_ACNT_GRP, 63) |
+ 	      FIELD_PREP(EN75_FOE_IB2_METER_GRP, 63);
+ 
++	if (dp == ETX_FPORT_QDMA1_HWF || dp == ETX_FPORT_QDMA0_HWF) {
++		u32 qid = (dp == ETX_FPORT_QDMA1_HWF ? ppe_wan_qid : ppe_lan_qid) & 0x7U;
++
++		ib2 |= EN75_FOE_IB2_FQOS | FIELD_PREP(EN75_FOE_IB2_QID, qid);
++		if (is_ipv6)
++			foe.ipv6.resv[EN75_FOE_IPV6_RESV_CHNL_IDX] = 0;
++		else
++			foe.ipv4.resv[EN75_FOE_IPV4_RESV_CHNL_IDX] = 0;
++	}
++
+ 	if (is_ipv6) {
+ 		foe.ipv6.ib2 = ib2;
+ 	} else {
+@@ -806,7 +830,8 @@
+ 	struct en75_ppe *ppe = m->private;
+ 
+ 	seq_printf(m, "enabled        : %d\n", ppe->enabled);
+-	seq_printf(m, "wan_dp         : %u\n", ppe_wan_dp);
++	seq_printf(m, "wan_dp         : %u (qid=%u)\n", ppe_wan_dp, ppe_wan_qid & 0x7U);
++	seq_printf(m, "lan_dp         : %u (qid=%u)\n", ppe_lan_dp, ppe_lan_qid & 0x7U);
+ 	seq_printf(m, "foe_entries    : %u\n", EN75_PPE_ENTRIES);
+ 	seq_printf(m, "tb_used        : %u\n", ppe_r32(ppe, EN75_PPE_TB_USED) & 0x3fffU);
+ 	seq_printf(m, "rx_unbind_rate : %llu\n", ppe->stats.rx_unbind_rate);
+diff -Naur a/econet_ppe.h b/econet_ppe.h
+--- a/econet_ppe.h	2026-12-14 03:12:56.082906612 +0300
++++ b/econet_ppe.h	2026-12-14 03:13:24.558899281 +0300
+@@ -164,8 +164,13 @@
+ #define EN75_FOE_IB2_FQOS		BIT(4)
+ #define EN75_FOE_IB2_DP			GENMASK(7, 5)
+ #define EN75_FOE_IB2_MCAST		BIT(8)
+-#define EN75_FOE_IB2_ACNT_GRP		GENMASK(17, 12)
+-#define EN75_FOE_IB2_METER_GRP		GENMASK(23, 18)
++/* Stok hw_nat.ko::PpeSetInfoBlk2 ile birebir: [17:12]=METER_GRP, [23:18]=ACNT_GRP */
++#define EN75_FOE_IB2_METER_GRP		GENMASK(17, 12)
++#define EN75_FOE_IB2_ACNT_GRP		GENMASK(23, 18)
++
++/* HWF QoS kanal indeksleri (PpeSetPortInfo: IPv4 +0x29 = resv[9], IPv6 +0x35 = resv[13]) */
++#define EN75_FOE_IPV4_RESV_CHNL_IDX	9
++#define EN75_FOE_IPV6_RESV_CHNL_IDX	13
+ #define EN75_FOE_IB2_DSCP		GENMASK(31, 24)
+ 
+ /* Big-Endian 20 baytlık L2 yeniden yazım bloğu */
+diff -Naur a/econet_qdma.c b/econet_qdma.c
+--- a/econet_qdma.c	2026-12-14 03:12:56.082906612 +0300
++++ b/econet_qdma.c	2026-12-14 03:13:24.562899279 +0300
+@@ -9,6 +9,8 @@
+ #include <linux/platform_device.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/prefetch.h>
++#include <linux/iopoll.h>
++#include <net/pkt_cls.h>
+ 
+ #define EN75_RX_HEADROOM	32
+ 
+@@ -120,6 +122,12 @@
+ 	struct net_device 		*napi_dev;
+ 	struct en75_qdma_cfg 		cfg;
+ 	const struct en75_soc_data	*soc;
++
++	/* Donanim QoS & shaper durumu (kanal 0) */
++	u8				qos_mode;
++	u8				qos_weights[EN75_NUM_QUEUES];
++	u32				ch0_rate_kbps;
++	u8				ch0_burst_scale;
+ };
+ 
+ static void en75_fill_rx_queue(struct en75_q_rx *q, u32 end_i)
+@@ -933,6 +941,259 @@
+ 	return ret;
+ }
+ 
++
++static const u8 en75_default_wrr_weights[EN75_NUM_QUEUES] = {
++	1, 2, 4, 8, 12, 16, 24, 32
++};
++
++static const char * const en75_qos_mode_names[] = {
++	[EN75_QOS_WRR]    = "wrr",
++	[EN75_QOS_SP]     = "sp",
++	[EN75_QOS_SPWRR7] = "spwrr7",
++	[EN75_QOS_SPWRR6] = "spwrr6",
++	[EN75_QOS_SPWRR5] = "spwrr5",
++	[EN75_QOS_SPWRR4] = "spwrr4",
++	[EN75_QOS_SPWRR3] = "spwrr3",
++	[EN75_QOS_SPWRR2] = "spwrr2",
++};
++
++const char *en75_qdma_qos_mode_str(u8 mode)
++{
++	return mode < ARRAY_SIZE(en75_qos_mode_names) ?
++	       en75_qos_mode_names[mode] : "unknown";
++}
++
++static int en75_qdma_write_wrr_weight(struct en75_qdma *qdma, u8 ch, u8 q, u8 weight)
++{
++	struct qregs_wrr_weight w = {0};
++
++	set_qregs_wrr_weight_write(&w, true);
++	set_qregs_wrr_weight_channel(&w, ch);
++	set_qregs_wrr_weight_queue(&w, q);
++	w.value = weight;
++	en75_wreg(w, &qdma->regs->wrr_weight);
++
++	return read_poll_timeout(en75_rreg, w, is_qregs_wrr_weight_done(&w),
++				 10, 5000, false, &qdma->regs->wrr_weight);
++}
++
++static int en75_qdma_set_ch_qos_locked(struct en75_qdma *qdma, u8 ch, u8 mode,
++				       const u8 weights[EN75_NUM_QUEUES])
++{
++	u32 word_idx, reg_val;
++	int q, err;
++
++	if (ch >= EN75_NUM_CHANNELS || mode > EN75_QOS_SPWRR2)
++		return -EINVAL;
++
++	/* Byte-modlu 16B birimli WRR acik tut (stok qdma_wan.ko ile uyumlu) */
++	{
++		struct wrr_mode wm = en75_rreg(&qdma->regs->wrr_mode);
++
++		wm.word |= 0x80000008U;
++		en75_wreg(wm, &qdma->regs->wrr_mode);
++	}
++
++	word_idx = ch >> 3;
++	reg_val = en75_rreg(&qdma->regs->ch_qmode[word_idx]);
++	reg_val &= ~QREGS_CH_QMODE_MASK(ch);
++	reg_val |= ((u32)(mode & 0x7U)) << QREGS_CH_QMODE_SHIFT(ch);
++	en75_wreg(reg_val, &qdma->regs->ch_qmode[word_idx]);
++
++	for (q = 0; q < EN75_NUM_QUEUES; q++) {
++		u8 w = weights[q] ? weights[q] : 1;
++
++		err = en75_qdma_write_wrr_weight(qdma, ch, q, w);
++		if (err)
++			return err;
++		if (ch == 0)
++			qdma->qos_weights[q] = w;
++	}
++
++	if (ch == 0)
++		qdma->qos_mode = mode;
++
++	return 0;
++}
++
++int en75_qdma_set_ch_qos(struct en75_qdma *qdma, u8 ch, u8 mode,
++			 const u8 weights[EN75_NUM_QUEUES])
++{
++	if (!qdma || !weights)
++		return -EINVAL;
++
++	guard(mutex)(&qdma->lock);
++	return en75_qdma_set_ch_qos_locked(qdma, ch, mode, weights);
++}
++
++static int en75_qdma_write_limit_param(struct en75_qdma *qdma, u8 ch,
++				       u8 type, u16 val16)
++{
++	u32 reg = QREGS_TX_LIMIT_PARAM_WR |
++		  FIELD_PREP(QREGS_TX_LIMIT_PARAM_TYPE_MASK, type) |
++		  FIELD_PREP(QREGS_TX_LIMIT_PARAM_CH_MASK, ch) |
++		  FIELD_PREP(QREGS_TX_LIMIT_PARAM_VAL_MASK, val16);
++	u32 rd;
++
++	en75_wreg(reg, &qdma->regs->tx_limit_param);
++	return read_poll_timeout(en75_rreg, rd, rd & QREGS_TX_LIMIT_PARAM_DONE,
++				 10, 5000, false, &qdma->regs->tx_limit_param);
++}
++
++int en75_qdma_set_tx_ratelimit(struct en75_qdma *qdma, u8 ch,
++			       u32 rate_kbps, u8 bucket_scale)
++{
++	const u32 unit_kbps = 8; /* tick = 8000 / 8 = 1000 -> maks 524 Mbps, 8 kbps adim */
++	u32 ch_en, cfg, pir, pbs, pbs_kbps;
++	int err;
++
++	if (!qdma || ch >= EN75_NUM_CHANNELS)
++		return -EINVAL;
++
++	static_assert(offsetof(struct qregs, ch_qmode) == 0x180);
++
++	guard(mutex)(&qdma->lock);
++
++	ch_en = en75_rreg(&qdma->regs->ch_lim_en);
++	if (rate_kbps == 0) {
++		ch_en &= ~BIT(ch);
++		en75_wreg(ch_en, &qdma->regs->ch_lim_en);
++		if (ch_en == 0) {
++			cfg = en75_rreg(&qdma->regs->tx_limit_cfg);
++			cfg &= ~QREGS_TX_LIMIT_CFG_EN;
++			en75_wreg(cfg, &qdma->regs->tx_limit_cfg);
++		}
++		if (ch == 0)
++			qdma->ch0_rate_kbps = 0;
++		return 0;
++	}
++
++	if (bucket_scale > 15)
++		bucket_scale = 15;
++	if (rate_kbps < unit_kbps)
++		rate_kbps = unit_kbps;
++
++	/* Stok qdma_wan.ko: tick = 8000/unit_kbps, PBS = 0.625 * rate_kbps */
++	cfg = en75_rreg(&qdma->regs->tx_limit_cfg);
++	cfg &= ~(QREGS_TX_LIMIT_CFG_SCALE_MASK | QREGS_TX_LIMIT_CFG_TICK_MASK);
++	cfg |= FIELD_PREP(QREGS_TX_LIMIT_CFG_SCALE_MASK, bucket_scale) |
++	       FIELD_PREP(QREGS_TX_LIMIT_CFG_TICK_MASK, 8000U / unit_kbps);
++	en75_wreg(cfg, &qdma->regs->tx_limit_cfg);
++
++	pir = clamp_t(u32, DIV_ROUND_UP(rate_kbps, unit_kbps), 1U, 0xffffU);
++	pbs_kbps = (rate_kbps >> 1) + (rate_kbps >> 3);
++	pbs = clamp_t(u32, DIV_ROUND_UP(pbs_kbps, unit_kbps), 1U, 0xffffU);
++
++	err = en75_qdma_write_limit_param(qdma, ch, QREGS_TX_LIMIT_TYPE_PIR, (u16)pir);
++	if (err)
++		return err;
++
++	err = en75_qdma_write_limit_param(qdma, ch, QREGS_TX_LIMIT_TYPE_PBS, (u16)pbs);
++	if (err)
++		return err;
++
++	ch_en |= BIT(ch);
++	en75_wreg(ch_en, &qdma->regs->ch_lim_en);
++	cfg |= QREGS_TX_LIMIT_CFG_EN;
++	en75_wreg(cfg, &qdma->regs->tx_limit_cfg);
++
++	if (ch == 0) {
++		qdma->ch0_rate_kbps = rate_kbps;
++		qdma->ch0_burst_scale = bucket_scale;
++	}
++
++	return 0;
++}
++
++void en75_qdma_get_qos_state(struct en75_qdma *qdma, u8 *mode,
++			     u8 weights[EN75_NUM_QUEUES],
++			     u32 *rate_kbps, u8 *burst_scale)
++{
++	guard(mutex)(&qdma->lock);
++	if (mode)
++		*mode = qdma->qos_mode;
++	if (weights)
++		memcpy(weights, qdma->qos_weights, EN75_NUM_QUEUES);
++	if (rate_kbps)
++		*rate_kbps = qdma->ch0_rate_kbps;
++	if (burst_scale)
++		*burst_scale = qdma->ch0_burst_scale;
++}
++
++int en75_qdma_setup_tc_tbf(struct en75_qdma *qdma, u8 ch,
++			   struct tc_tbf_qopt_offload *qopt)
++{
++	u64 kbps;
++
++	if (!qdma || !qopt)
++		return -EOPNOTSUPP;
++
++	switch (qopt->command) {
++	case TC_TBF_REPLACE:
++		kbps = div_u64(qopt->replace_params.rate.rate_bytes_ps * 8ULL + 500ULL,
++			       1000ULL);
++		return en75_qdma_set_tx_ratelimit(qdma, ch, (u32)min_t(u64, kbps, 500000ULL),
++						  1);
++	case TC_TBF_DESTROY:
++		return en75_qdma_set_tx_ratelimit(qdma, ch, 0, 1);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++int en75_qdma_setup_tc_ets(struct en75_qdma *qdma, u8 ch,
++			   struct tc_ets_qopt_offload *qopt)
++{
++	u8 weights[EN75_NUM_QUEUES];
++	int i, strict_cnt = 0;
++	u8 mode;
++
++	if (!qdma || !qopt)
++		return -EOPNOTSUPP;
++
++	switch (qopt->command) {
++	case TC_ETS_REPLACE: {
++		u32 max_q = 1;
++		int bands = min_t(int, qopt->replace_params.bands, EN75_NUM_QUEUES);
++
++		for (i = 0; i < EN75_NUM_QUEUES; i++)
++			weights[i] = 1;
++
++		for (i = 0; i < bands; i++) {
++			if (qopt->replace_params.quanta[i] == 0)
++				strict_cnt++;
++			else if (qopt->replace_params.quanta[i] > max_q)
++				max_q = qopt->replace_params.quanta[i];
++		}
++
++		/* Linux ETS band 0 en yuksek oncelikli; donanimda queue 7 en yuksek SP */
++		for (i = 0; i < bands; i++) {
++			u32 qv = qopt->replace_params.quanta[i];
++			int hwq = (EN75_NUM_QUEUES - 1) - i;
++
++			if (qv > 0) {
++				u32 scaled = DIV_ROUND_UP(qv * 64U, max_q);
++
++				weights[hwq] = clamp_t(u32, scaled, 1U, 254U);
++			}
++		}
++
++		if (strict_cnt >= 7 || strict_cnt == bands)
++			mode = EN75_QOS_SP;
++		else if (strict_cnt == 0)
++			mode = EN75_QOS_WRR;
++		else
++			mode = EN75_QOS_SPWRR7 + (strict_cnt - 1);
++
++		return en75_qdma_set_ch_qos(qdma, ch, mode, weights);
++	}
++	case TC_ETS_DESTROY:
++		return en75_qdma_set_ch_qos(qdma, ch, EN75_QOS_SPWRR4, en75_default_wrr_weights);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
+ static int en75_init_final(struct en75_qdma *qdma)
+ {
+ 	struct qregs_qcfg qcfg;
+@@ -1025,6 +1286,11 @@
+ 		en75_wreg(0xa0200020U, &qdma->regs->buf_usage_cfg);
+ 	}
+ 
++	/* Varsayilan QDMA kanal 0 hibrit QoS: Q7..Q4 SP (interaktif), Q3..Q0 agirlikli WRR */
++	en75_qdma_set_ch_qos_locked(qdma, 0, EN75_QOS_SPWRR4, en75_default_wrr_weights);
++	qdma->ch0_rate_kbps = 0;
++	qdma->ch0_burst_scale = 1;
++
+ 	return 0;
+ }
+ 
+@@ -1261,6 +1527,7 @@
+ 	if (!debug)
+ 		return qdma;
+ 
++	debug->qdma = qdma;
+ 	debug->regs = qdma_regs;
+ 	debug->hwf_desc = qdma->hwf_desc;
+ 	BUILD_BUG_ON(ARRAY_SIZE(qdma->q_rx) != ARRAY_SIZE(debug->chains));
+diff -Naur a/qdma_regs.h b/qdma_regs.h
+--- a/qdma_regs.h	2026-12-14 03:12:56.082906612 +0300
++++ b/qdma_regs.h	2026-12-14 03:13:24.558899281 +0300
+@@ -424,10 +424,9 @@
+ 	u8 unused_10[28];
+ 
+ 	/**
+-	 * qregs_ch_qmode: Per-channel queue prioritization mode (WRR / SP), TODO
+-	 * document
++	 * qregs_ch_qmode: Kanal basina kuyruk oncelik modu (WRR / SP), 0x180..0x18f
+ 	 */
+-	u8 unused_11[16];
++	u32 ch_qmode[4];
+ 
+ 	u8 unused_12[112];
+ 
+@@ -1075,4 +1074,31 @@
+ 	x->word = FIELD_SET(x->word, QREGS_RXRING_LOW_RING1_MASK, v);
+ }
+ 
+-#endif
+\ No newline at end of file
++/* EN751221 QDMA Donanim QoS ve Rate Limiter tanimlari */
++enum en75_qdma_qos_mode {
++	EN75_QOS_WRR		= 0,
++	EN75_QOS_SP		= 1,
++	EN75_QOS_SPWRR7		= 2,
++	EN75_QOS_SPWRR6		= 3,
++	EN75_QOS_SPWRR5		= 4,
++	EN75_QOS_SPWRR4		= 5,
++	EN75_QOS_SPWRR3		= 6,
++	EN75_QOS_SPWRR2		= 7,
++};
++
++#define QREGS_TX_LIMIT_CFG_EN			BIT(31)
++#define QREGS_TX_LIMIT_CFG_SCALE_MASK		GENMASK(19, 16)
++#define QREGS_TX_LIMIT_CFG_TICK_MASK		GENMASK(15, 0)
++
++#define QREGS_TX_LIMIT_PARAM_WR			BIT(31)
++#define QREGS_TX_LIMIT_PARAM_DONE		BIT(30)
++#define QREGS_TX_LIMIT_PARAM_TYPE_MASK		GENMASK(29, 28)
++#define QREGS_TX_LIMIT_PARAM_CH_MASK		GENMASK(20, 16)
++#define QREGS_TX_LIMIT_PARAM_VAL_MASK		GENMASK(15, 0)
++#define QREGS_TX_LIMIT_TYPE_PIR			2U
++#define QREGS_TX_LIMIT_TYPE_PBS			3U
++
++#define QREGS_CH_QMODE_SHIFT(ch)		(((ch) & 7U) * 4U)
++#define QREGS_CH_QMODE_MASK(ch)			(0x7U << QREGS_CH_QMODE_SHIFT(ch))
++
++#endif

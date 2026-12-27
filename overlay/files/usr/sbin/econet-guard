@@ -1,0 +1,276 @@
+#!/bin/sh
+# EcoNet VC220-G3u v2 Saglik ve Kararlilik Bekcisi (V3.7.2)
+# - OOM koruma (-900) ve dusuk bellek temizligi
+# - LuCI / rpcd / uhttpd saglik kontrolu (sysupgrade sirasinda devre disi)
+# - Aktif STA (kablosuz kopru) varken ASLA toplu wpad restart atmaz;
+#   aktif arayuzu olmayan radyoda bosuna wpad restart dongusune girmez.
+
+ui_fail=0
+r0_fail=0
+r1_fail=0
+r0_up_try=0
+r1_up_try=0
+last_cache_drop=0
+last_phy0_mcu=0
+last_phy0_beacon=0
+last_phy0_bcn_log=0
+
+is_upgrading() {
+	[ -f /tmp/sysupgrade.tgz ] && return 0
+	[ -d /tmp/root ] && return 0
+	ps w 2>/dev/null | grep -q '[s]ysupgrade\|[d]o_stage2' && return 0
+	return 1
+}
+
+protect_daemons() {
+	echo -900 > /proc/$$/oom_score_adj 2>/dev/null || true
+	for name in procd ubusd netifd hostapd wpa_supplicant uhttpd rpcd dropbear pppd dnsmasq odhcpd relayd; do
+		for p in $(pidof "$name" 2>/dev/null); do
+			echo -900 > "/proc/$p/oom_score_adj" 2>/dev/null || true
+		done
+	done
+}
+
+check_mt7603_health() {
+	local f="/sys/kernel/debug/ieee80211/phy0/mt76/reset" cur bcn now
+	[ -r "$f" ] || return 0
+	cur=$(awk -F: '/MCU hang:/{gsub(/[[:space:]]/,"",$2); print $2}' "$f" 2>/dev/null)
+	case "$cur" in
+		""|*[!0-9]*) ;;
+		*)
+			if [ "$cur" -gt "$last_phy0_mcu" ]; then
+				# mt7603e MCU kilitlenmesinde wifi up radio0 hostapd'yi D-sleep'e sokabildigi icin yalnizca uyari logla.
+				logger -t econet-guard "UYARI: mt7603e (phy0) MCU hang sayaci artti (${last_phy0_mcu} -> ${cur}); yeniden baslatma gerekebilir."
+				last_phy0_mcu="$cur"
+			fi
+			;;
+	esac
+	bcn=$(awk -F: '/Beacon stuck:/{gsub(/[[:space:]]/,"",$2); print $2}' "$f" 2>/dev/null)
+	case "$bcn" in
+		""|*[!0-9]*) ;;
+		*)
+			if [ "$bcn" -gt "$last_phy0_beacon" ]; then
+				now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+				if [ "$last_phy0_beacon" -eq 0 ] || [ $((now - last_phy0_bcn_log)) -ge 300 ]; then
+					logger -t econet-guard "UYARI: mt7603e (phy0) Beacon stuck sayaci artti (${last_phy0_beacon} -> ${bcn}); surucu kurtarmasi devrede."
+					last_phy0_bcn_log="$now"
+				fi
+				last_phy0_beacon="$bcn"
+			fi
+			;;
+	esac
+}
+
+check_mem() {
+	local avail now
+	avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)
+	[ -n "$avail" ] || return 0
+	now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+	if [ "$avail" -lt 12288 ] && [ $((now - last_cache_drop)) -ge 60 ]; then
+		last_cache_drop="$now"
+		logger -t econet-guard "Dusuk bellek algilandi (${avail} KB), onbellek bosaltiliyor"
+		sync
+		echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+	fi
+}
+
+check_web_ui() {
+	local ok=1
+	if ! pidof rpcd >/dev/null 2>&1 || ! pidof uhttpd >/dev/null 2>&1; then
+		ok=0
+	elif ! ubus -t 4 list network.interface >/dev/null 2>&1; then
+		ok=0
+	elif command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -T 4 --spider http://127.0.0.1/ >/dev/null 2>&1 || ok=0
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -T 4 --spider http://127.0.0.1/ >/dev/null 2>&1 || ok=0
+	fi
+
+	if [ "$ok" -eq 0 ]; then
+		ui_fail=$((ui_fail + 1))
+		if [ "$ui_fail" -ge 2 ]; then
+			logger -t econet-guard "LuCI/rpcd yanit vermiyor (fail=$ui_fail), yeniden baslatiliyor"
+			/etc/init.d/rpcd restart >/dev/null 2>&1 || true
+			sleep 1
+			/etc/init.d/uhttpd restart >/dev/null 2>&1 || true
+			ui_fail=0
+		fi
+	else
+		ui_fail=0
+	fi
+}
+
+radio_has_mode() {
+	local radio="$1"
+	local target="$2"
+	uci -q show wireless 2>/dev/null | awk -F= -v r="$radio" -v t="$target" '
+		{
+			k = $1
+			v = substr($0, length(k) + 2)
+			gsub(/^["'\'']|["'\'']$/, "", v)
+			n = split(k, parts, ".")
+			if (n < 2) next
+			sec = parts[2]
+			if (n == 2 && v == "wifi-iface") iface[sec] = 1
+			if (n == 3 && parts[3] == "device") dev[sec] = v
+			if (n == 3 && parts[3] == "mode") mode[sec] = v
+			if (n == 3 && parts[3] == "disabled") dis[sec] = v
+		}
+		END {
+			for (s in iface) {
+				if (dis[s] == "1") continue
+				if (r != "" && dev[s] != r) continue
+				m = (mode[s] == "" ? "ap" : mode[s])
+				if (m == t) { found = 1; break }
+			}
+			exit(found ? 0 : 1)
+		}
+	'
+}
+
+radio_has_sta() {
+	radio_has_mode "$1" "sta"
+}
+
+radio_has_ap() {
+	radio_has_mode "$1" "ap"
+}
+
+any_active_sta() {
+	radio_has_mode "" "sta"
+}
+
+get_ap_ifname() {
+	local status="$1"
+	local radio="$2"
+	local i=0 m ifn
+	while [ "$i" -lt 8 ]; do
+		m=$(echo "$status" | jsonfilter -e "@.${radio}.interfaces[${i}].config.mode" 2>/dev/null)
+		ifn=$(echo "$status" | jsonfilter -e "@.${radio}.interfaces[${i}].ifname" 2>/dev/null)
+		[ -n "$m" ] || [ -n "$ifn" ] || break
+		if [ "$m" = "ap" ] && [ -n "$ifn" ]; then
+			echo "$ifn"
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+check_radio() {
+	local radio="$1"
+	local fail_var="$2"
+	local try_var="$3"
+	local status disabled pending up ap_if chan_ok cur_fail cur_try has_sta has_ap hapd_st hapd_cac
+
+	status=$(ubus -t 4 call network.wireless status 2>/dev/null) || return 0
+	command -v jsonfilter >/dev/null 2>&1 || return 0
+
+	disabled=$(echo "$status" | jsonfilter -e "@.${radio}.disabled" 2>/dev/null)
+	pending=$(echo "$status" | jsonfilter -e "@.${radio}.pending" 2>/dev/null)
+	up=$(echo "$status" | jsonfilter -e "@.${radio}.up" 2>/dev/null)
+
+	[ "$disabled" = "false" ] || { eval "$fail_var=0"; eval "$try_var=0"; return 0; }
+	[ "$pending" = "false" ] || return 0
+
+	has_sta=0
+	has_ap=0
+	radio_has_sta "$radio" && has_sta=1
+	radio_has_ap "$radio" && has_ap=1
+
+	# Bu radyoda aktif STA veya AP arayuzu yoksa hicbir islem yapma
+	if [ "$has_sta" -eq 0 ] && [ "$has_ap" -eq 0 ]; then
+		eval "$fail_var=0"
+		eval "$try_var=0"
+		return 0
+	fi
+
+	# STA (kablosuz kopru / istemci) olan radyoda ust ag anlik koparsa wpad restart ATMA!
+	if [ "$has_sta" -eq 1 ]; then
+		if [ "$up" != "true" ] || ! pidof wpa_supplicant >/dev/null 2>&1; then
+			eval "cur_fail=\$$fail_var"
+			cur_fail=$((cur_fail + 1))
+			eval "$fail_var=$cur_fail"
+			if [ "$cur_fail" -ge 3 ]; then
+				logger -t econet-guard "STA radyosu $radio devre disi (up=$up), yalnizca wifi up $radio tetikleniyor"
+				wifi up "$radio" >/dev/null 2>&1 || true
+				eval "$fail_var=0"
+			fi
+		else
+			eval "$fail_var=0"
+		fi
+		eval "$try_var=0"
+		return 0
+	fi
+
+	ap_if=$(get_ap_ifname "$status" "$radio" || true)
+	if [ -n "$ap_if" ]; then
+		hapd_st=$(ubus -t 3 call "hostapd.${ap_if}" get_status 2>/dev/null || true)
+		if [ -n "$hapd_st" ]; then
+			hapd_cac=$(echo "$hapd_st" | jsonfilter -e '@.dfs.cac_active' 2>/dev/null)
+			case "$(echo "$hapd_st" | jsonfilter -e '@.status' 2>/dev/null)" in
+			ACS|HT_SCAN|COUNTRY_UPDATE)
+				return 0
+				;;
+			esac
+			[ "$hapd_cac" = "true" ] && return 0
+		fi
+	fi
+
+	chan_ok=1
+	if [ -n "$ap_if" ] && command -v iw >/dev/null 2>&1; then
+		iw dev "$ap_if" info 2>/dev/null | grep -q "channel " || chan_ok=0
+	fi
+
+	if [ "$up" != "true" ] || [ -z "$ap_if" ] || [ "$chan_ok" -eq 0 ] || ! pidof hostapd >/dev/null 2>&1; then
+		eval "cur_fail=\$$fail_var"
+		cur_fail=$((cur_fail + 1))
+		eval "$fail_var=$cur_fail"
+		if [ "$cur_fail" -ge 3 ]; then
+			if any_active_sta; then
+				# Sistemde aktif STA varken toplu wpad restart kopruyu dusurur; yalnizca ilgili radyoyu kaldir.
+				logger -t econet-guard "Wi-Fi $radio yayini dusmus (up=$up if=$ap_if chan_ok=$chan_ok), aktif STA nedeniyle yalnizca wifi up $radio tetikleniyor"
+				wifi up "$radio" >/dev/null 2>&1 || true
+				eval "$try_var=0"
+			else
+				eval "cur_try=\$$try_var"
+				if ! pidof hostapd >/dev/null 2>&1 || [ "$cur_try" -ge 2 ]; then
+					logger -t econet-guard "Wi-Fi $radio yayini dusmus (up=$up if=$ap_if chan_ok=$chan_ok try=$cur_try), son care wpad restart + wifi up"
+					/etc/init.d/wpad restart >/dev/null 2>&1 || true
+					sleep 2
+					wifi up "$radio" >/dev/null 2>&1 || true
+					eval "$try_var=0"
+				else
+					# Diger saglam radyoyu kesmeden once yalnizca sorunlu radyoyu yeniden baslat.
+					cur_try=$((cur_try + 1))
+					eval "$try_var=$cur_try"
+					logger -t econet-guard "Wi-Fi $radio yayini dusmus (up=$up if=$ap_if chan_ok=$chan_ok try=$cur_try), once yalnizca wifi up $radio deneniyor"
+					wifi up "$radio" >/dev/null 2>&1 || true
+				fi
+			fi
+			eval "$fail_var=0"
+		fi
+	else
+		eval "$fail_var=0"
+		eval "$try_var=0"
+	fi
+}
+
+protect_daemons
+while true; do
+	sleep 25
+	if is_upgrading; then
+		ui_fail=0
+		r0_fail=0
+		r1_fail=0
+		r0_up_try=0
+		r1_up_try=0
+		continue
+	fi
+	protect_daemons
+	check_mem
+	check_web_ui
+	check_mt7603_health
+	check_radio radio0 r0_fail r0_up_try
+	check_radio radio1 r1_fail r1_up_try
+done

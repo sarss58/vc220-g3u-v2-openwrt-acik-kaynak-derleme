@@ -1,0 +1,42 @@
+#!/bin/sh
+# Ilk acilis (veya temiz kurulum) yapilandirmasi - kisisel veri icermez
+
+if [ -z "$(uci -q get firewall.econet_qos)" ]; then
+	uci set firewall.econet_qos='include'
+	uci set firewall.econet_qos.type='script'
+	uci set firewall.econet_qos.path='/etc/econet-qos-fw4.sh'
+	uci set firewall.econet_qos.fw4_compatible='1'
+	uci commit firewall
+fi
+
+if [ -n "$(uci -q get dhcp.@dnsmasq[0])" ]; then
+	uci set dhcp.@dnsmasq[0].cachesize='3000'
+	uci set dhcp.@dnsmasq[0].min_cache_ttl='120'
+	uci set dhcp.@dnsmasq[0].dnsforwardmax='150'
+	uci commit dhcp
+fi
+
+if [ -n "$(uci -q get uhttpd.main)" ]; then
+	uci set uhttpd.main.max_requests='16'
+	uci commit uhttpd
+fi
+
+mkdir -p /usr/share/nftables.d/chain-pre/mangle_forward
+/etc/init.d/econet-qos enable
+/etc/init.d/econet-guard enable
+/etc/init.d/econet-mode enable
+
+# Yalnizca kullanici ayar dosyalarini yedekle; sistem betik/arayuz dosyalari imajdan gelsin
+if [ -f /etc/sysupgrade.conf ]; then
+	sed -i '/^\/etc\/init\.d\/econet-/d; /^\/etc\/econet-qos-fw4\.sh$/d; /^\/etc\/hotplug\.d\/iface\/98-econet-relayd$/d; /^\/etc\/hotplug\.d\/iface\/99-econet-qos$/d; /^\/etc\/hotplug\.d\/net\/99-econet-qos$/d; /^\/usr\/sbin\/econet-/d; /^\/usr\/share\/luci\/menu\.d\/luci-app-econet-/d; /^\/usr\/share\/rpcd\/acl\.d\/luci-/d; /^\/www\/luci-static\/resources\/view\//d; /^\/usr\/share\/nftables\.d\/chain-pre\/mangle_forward\/20-econet-qos\.nft$/d; /^\/etc\/sysctl\.conf$/d' /etc/sysupgrade.conf
+fi
+
+for p in /etc/config/econet_qos /etc/config/econet_mode; do
+	grep -qxF "$p" /etc/sysupgrade.conf 2>/dev/null || echo "$p" >> /etc/sysupgrade.conf
+done
+
+# Firmware guncellemesi sonrasi eski LuCI menu/view onbellegini temizle
+rm -f /tmp/luci-indexcache.* /tmp/luci-modulecache/* 2>/dev/null || true
+
+exit 0
+

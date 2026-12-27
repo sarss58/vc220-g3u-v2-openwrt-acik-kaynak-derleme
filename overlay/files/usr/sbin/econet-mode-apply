@@ -1,0 +1,603 @@
+#!/bin/sh
+# EcoNet VC220-G3u v2: Tek tikla DSL <-> AP <-> Kablosuz Kopru (Wi-Fi Tekrarlayici) Gecisi
+# - Her mod gecisinde br-lan ve lan1/lan2/lan3/wan DSA portlarini otomatik korur/onarir.
+# - Kablosuz Kopru modunda varsayilan alt mod Router / NAT (en kararli); istege bagli relayd.
+# - Yarissiz calisma icin flock ve iptal edilebilir kurtarma bayragi kullanir.
+
+LOCK_FILE="/var/lock/econet-network.lock"
+RECOVER_FLAG="/tmp/econet_relayd_recover.flag"
+BOUNCE_FLAG="/tmp/econet_relayd_bounce.flag"
+MODE_RECOVER_FLAG="/tmp/econet_mode_recover.flag"
+MODE_BOUNCE_FLAG="/tmp/econet_mode_bounce.flag"
+
+add_cidr_if_missing() {
+	local ip="$1"
+	case "$ip" in
+	*/*) echo "$ip" ;;
+	*) echo "${ip}/24" ;;
+	esac
+}
+
+ssid_byte_len() {
+	printf '%s' "$1" | wc -c | awk '{print $1}'
+}
+
+is_wwan_up() {
+	[ "$(ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)" = "true" ]
+}
+
+get_wwan_ip() {
+	ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null
+}
+
+relayd_running_with_ip() {
+	local ip="$1" esc
+	[ -n "$ip" ] || return 1
+	esc=$(printf '%s' "$ip" | sed 's/\./\\./g')
+	ps w 2>/dev/null | grep -Eq "[r]elayd .* -L ${esc}( |$)"
+}
+
+bounce_lan_ports() {
+	local p
+	for p in lan1 lan2 lan3 wan; do
+		[ -d "/sys/class/net/$p" ] && ip link set dev "$p" down >/dev/null 2>&1 || true
+	done
+	sleep 1
+	for p in lan1 lan2 lan3 wan; do
+		[ -d "/sys/class/net/$p" ] && ip link set dev "$p" up >/dev/null 2>&1 || true
+	done
+}
+
+find_fw_zone() {
+	local target="$1"
+	local i=0 name
+	while uci -q get "firewall.@zone[$i]" >/dev/null 2>&1; do
+		name=$(uci -q get "firewall.@zone[$i].name")
+		if [ "$name" = "$target" ]; then
+			echo "$i"
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+fw_zone_has_net() {
+	local idx="$1" net="$2" cur
+	cur=$(uci -q get "firewall.@zone[$idx].network")
+	for x in $cur; do
+		[ "$x" = "$net" ] && return 0
+	done
+	return 1
+}
+
+fw_zone_add_net() {
+	local idx="$1" net="$2"
+	[ -n "$idx" ] || return 0
+	fw_zone_has_net "$idx" "$net" || uci add_list "firewall.@zone[$idx].network=$net"
+}
+
+fw_zone_del_net() {
+	local idx="$1" net="$2"
+	[ -n "$idx" ] || return 0
+	uci -q del_list "firewall.@zone[$idx].network=$net" || true
+}
+
+ensure_br_lan_ports() {
+	local idx=0 found="" name p
+	while uci -q get "network.@device[$idx]" >/dev/null 2>&1; do
+		name=$(uci -q get "network.@device[$idx].name")
+		if [ "$name" = "br-lan" ]; then
+			found="$idx"
+			break
+		fi
+		idx=$((idx + 1))
+	done
+
+	if [ -z "$found" ]; then
+		found=$(uci add network device)
+		uci set "network.${found}.name=br-lan"
+		uci set "network.${found}.type=bridge"
+	else
+		found="@device[$found]"
+		uci set "network.${found}.type=bridge"
+	fi
+
+	local cur_ports
+	cur_ports=$(uci -q get "network.${found}.ports")
+	for p in lan1 lan2 lan3 wan; do
+		[ -d "/sys/class/net/$p" ] || continue
+		case " $cur_ports " in
+		*" $p "*) ;;
+		*) uci add_list "network.${found}.ports=$p" ;;
+		esac
+	done
+
+	uci set network.lan.device='br-lan'
+	uci set network.lan.proto='static'
+}
+
+set_radio_country_if_empty() {
+	local radio="$1"
+	[ -n "$(uci -q get wireless.${radio})" ] || return 0
+	[ -n "$(uci -q get wireless.${radio}.country)" ] || uci set "wireless.${radio}.country=TR"
+}
+
+save_orig_leasetime() {
+	local cur_lt
+	[ "$(uci -q get econet_mode.device._orig_leasetime_set)" = "1" ] && return 0
+	cur_lt=$(uci -q get dhcp.lan.leasetime)
+	if [ -n "$cur_lt" ] && [ "$cur_lt" != "2m" ]; then
+		uci set "econet_mode.device._orig_leasetime=$cur_lt"
+		uci set econet_mode.device._orig_leasetime_set='1'
+	elif [ -z "$cur_lt" ]; then
+		uci set econet_mode.device._orig_leasetime='__EMPTY__'
+		uci set econet_mode.device._orig_leasetime_set='1'
+	fi
+}
+
+restore_orig_leasetime() {
+	local orig_lt orig_set
+	orig_set=$(uci -q get econet_mode.device._orig_leasetime_set)
+	orig_lt=$(uci -q get econet_mode.device._orig_leasetime)
+	if [ "$orig_set" = "1" ]; then
+		if [ "$orig_lt" = "__EMPTY__" ] || [ -z "$orig_lt" ]; then
+			uci -q delete dhcp.lan.leasetime || true
+		else
+			uci set "dhcp.lan.leasetime=$orig_lt"
+		fi
+		uci -q delete econet_mode.device._orig_leasetime || true
+		uci -q delete econet_mode.device._orig_leasetime_set || true
+	elif [ -n "$orig_lt" ]; then
+		if [ "$orig_lt" = "__EMPTY__" ]; then
+			uci -q delete dhcp.lan.leasetime || true
+		else
+			uci set "dhcp.lan.leasetime=$orig_lt"
+		fi
+		uci -q delete econet_mode.device._orig_leasetime || true
+	elif [ "$(uci -q get dhcp.lan.leasetime)" = "2m" ]; then
+		# Eski V3.7'den kalma sahipsiz 2m kurtarma suresini 12h'ye dondur
+		uci set dhcp.lan.leasetime='12h'
+	fi
+}
+
+save_orig_ip6assign() {
+	local cur_v
+	[ "$(uci -q get econet_mode.device._orig_ip6assign_set)" = "1" ] && return 0
+	cur_v=$(uci -q get network.lan.ip6assign)
+	if [ -n "$cur_v" ]; then
+		uci set "econet_mode.device._orig_ip6assign=$cur_v"
+	else
+		uci set econet_mode.device._orig_ip6assign='__EMPTY__'
+	fi
+	uci set econet_mode.device._orig_ip6assign_set='1'
+}
+
+restore_orig_ip6assign() {
+	local orig_v orig_set
+	orig_set=$(uci -q get econet_mode.device._orig_ip6assign_set)
+	orig_v=$(uci -q get econet_mode.device._orig_ip6assign)
+	if [ "$orig_set" = "1" ]; then
+		if [ "$orig_v" = "__EMPTY__" ] || [ -z "$orig_v" ]; then
+			uci -q delete network.lan.ip6assign || true
+		else
+			uci set "network.lan.ip6assign=$orig_v"
+		fi
+		uci -q delete econet_mode.device._orig_ip6assign || true
+		uci -q delete econet_mode.device._orig_ip6assign_set || true
+	fi
+}
+
+cleanup_repeater_sections() {
+	local lan_z="$1" wan_z="$2" hid_up
+	rm -f "$RECOVER_FLAG" "$BOUNCE_FLAG" "$MODE_RECOVER_FLAG" "$MODE_BOUNCE_FLAG"
+
+	uci -q delete network.wwan || true
+	uci -q delete network.stabridge || true
+	fw_zone_del_net "$lan_z" wwan
+	fw_zone_del_net "$lan_z" stabridge
+	fw_zone_del_net "$wan_z" wwan
+	fw_zone_del_net "$wan_z" stabridge
+
+	uci -q delete wireless.econet_rep_sta || true
+	uci -q delete wireless.econet_rep_ap || true
+	uci -q delete wireless.econet_rep_ap2 || true
+
+	if [ "$(uci -q get econet_mode.device._rep_hid_defaults)" = "1" ]; then
+		[ -n "$(uci -q get wireless.default_radio0)" ] && uci set wireless.default_radio0.disabled='0'
+		[ -n "$(uci -q get wireless.default_radio1)" ] && uci set wireless.default_radio1.disabled='0'
+		uci -q delete econet_mode.device._rep_hid_defaults || true
+	fi
+
+	hid_up=$(uci -q get econet_mode.device._rep_hid_uplink_default)
+	if [ -n "$hid_up" ] && [ -n "$(uci -q get wireless.${hid_up})" ]; then
+		uci set "wireless.${hid_up}.disabled=0"
+		uci -q delete econet_mode.device._rep_hid_uplink_default || true
+	fi
+
+	restore_orig_leasetime
+	restore_orig_ip6assign
+}
+
+acquire_lock() {
+	local fd="$1"
+	local tries="${2:-20}"
+	local i=0
+	while [ "$i" -lt "$tries" ]; do
+		flock -n "$fd" && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+mkdir -p /var/lock
+exec 8>"$LOCK_FILE"
+acquire_lock 8 20 || exit 1
+
+mode=$(uci -q get econet_mode.device.mode)
+dsl_ip=$(uci -q get econet_mode.device.dsl_ip)
+ap_ip=$(uci -q get econet_mode.device.ap_ip)
+ap_gw=$(uci -q get econet_mode.device.ap_gateway)
+ap_dns=$(uci -q get econet_mode.device.ap_dns)
+
+rep_bridge_type=$(uci -q get econet_mode.device.rep_bridge_type)
+rep_lan_ip=$(uci -q get econet_mode.device.rep_lan_ip)
+rep_uplink_radio=$(uci -q get econet_mode.device.rep_uplink_radio)
+rep_ssid=$(uci -q get econet_mode.device.rep_ssid)
+rep_bssid=$(uci -q get econet_mode.device.rep_bssid)
+rep_enc=$(uci -q get econet_mode.device.rep_encryption)
+rep_key=$(uci -q get econet_mode.device.rep_key)
+rep_ap_ssid=$(uci -q get econet_mode.device.rep_ap_ssid)
+rep_ap_enc=$(uci -q get econet_mode.device.rep_ap_encryption)
+rep_ap_key=$(uci -q get econet_mode.device.rep_ap_key)
+rep_dual_ap=$(uci -q get econet_mode.device.rep_dual_ap)
+rep_disable_rebind=$(uci -q get econet_mode.device.rep_disable_rebind)
+
+[ -n "$mode" ] || mode="dsl"
+[ -n "$dsl_ip" ] || dsl_ip="192.168.1.1/24"
+[ -n "$ap_ip" ] || ap_ip="192.168.1.200/24"
+[ -n "$ap_gw" ] || ap_gw="192.168.1.1"
+[ -n "$ap_dns" ] || ap_dns="192.168.1.1"
+[ -n "$rep_bridge_type" ] || rep_bridge_type="router"
+[ -n "$rep_lan_ip" ] || rep_lan_ip="192.168.2.1/24"
+[ -n "$rep_uplink_radio" ] || rep_uplink_radio="radio1"
+[ -n "$rep_enc" ] || rep_enc="psk2"
+[ -n "$rep_ap_enc" ] || rep_ap_enc="psk2"
+[ -n "$rep_dual_ap" ] || rep_dual_ap="0"
+[ -n "$rep_disable_rebind" ] || rep_disable_rebind="0"
+
+dsl_ip=$(add_cidr_if_missing "$dsl_ip")
+ap_ip=$(add_cidr_if_missing "$ap_ip")
+rep_lan_ip=$(add_cidr_if_missing "$rep_lan_ip")
+
+if [ "$rep_uplink_radio" = "radio0" ]; then
+	rep_ap_radio="radio1"
+else
+	rep_uplink_radio="radio1"
+	rep_ap_radio="radio0"
+fi
+
+lan_z=$(find_fw_zone lan)
+wan_z=$(find_fw_zone wan)
+need_relayd=0
+prev_wwan_up=0
+is_wwan_up && prev_wwan_up=1
+prev_wwan_ssid=$(uci -q get wireless.econet_rep_sta.ssid)
+prev_wwan_radio=$(uci -q get wireless.econet_rep_sta.device)
+prev_dhcp_ignore=$(uci -q get dhcp.lan.ignore)
+prev_was_relay=0
+[ "$(uci -q get network.stabridge.proto)" = "relay" ] && prev_was_relay=1
+
+ensure_br_lan_ports
+
+if [ "$mode" = "ap" ]; then
+	cleanup_repeater_sections "$lan_z" "$wan_z"
+	uci -q delete network.lan.ipaddr || true
+	uci add_list "network.lan.ipaddr=$ap_ip"
+	uci set "network.lan.gateway=$ap_gw"
+	uci set "network.lan.dns=$ap_dns"
+	uci set network.wan.auto='0'
+	uci set network.wan6.auto='0'
+
+	uci set dhcp.lan.ignore='1'
+	uci set dhcp.lan.ra='disabled'
+	uci set dhcp.lan.dhcpv6='disabled'
+	uci -q delete dhcp.econet_vip || true
+	[ -n "$(uci -q get dhcp.@dnsmasq[0])" ] && uci set dhcp.@dnsmasq[0].rebind_protection='1'
+
+	uci set econet_qos.global.role='ap'
+elif [ "$mode" = "repeater" ]; then
+	cleanup_repeater_sections "$lan_z" "$wan_z"
+	uci -q delete network.lan.gateway || true
+	uci -q delete network.lan.dns || true
+	uci set network.wan.auto='0'
+	uci set network.wan6.auto='0'
+	uci -q delete dhcp.econet_vip || true
+
+	# Repeater (router ve relay) modlarinda olu IPv6 dagitimini kapat
+	save_orig_ip6assign
+	uci -q delete network.lan.ip6assign || true
+	uci set dhcp.lan.ra='disabled'
+	uci set dhcp.lan.dhcpv6='disabled'
+
+	# WWAN (STA istemci) arayuzu
+	uci set network.wwan='interface'
+	uci set network.wwan.proto='dhcp'
+	uci set network.wwan.metric='10'
+
+	if [ "$rep_bridge_type" = "relay" ]; then
+		# Ilk baglantida tarayici wwan IP'sini okuyabilsin diye gecici LAN IP yalnizca
+		# rep_ssid yeni/farkli iken ve wwan henuz bagli degilken korunur.
+		# wwan baglandiginda (veya zaten bagliysa) LAN IP kesinlikle rep_lan_ip yapilir.
+		same_sta=0
+		if [ "$prev_wwan_up" = "1" ] && [ -n "$rep_ssid" ] && \
+		   [ "$prev_wwan_ssid" = "$rep_ssid" ] && [ "$prev_wwan_radio" = "$rep_uplink_radio" ]; then
+			same_sta=1
+		fi
+		if [ -z "$rep_ssid" ] || [ "$same_sta" = "1" ]; then
+			uci -q delete network.lan.ipaddr || true
+			uci add_list "network.lan.ipaddr=$rep_lan_ip"
+		fi
+
+		uci set network.stabridge='interface'
+		uci set network.stabridge.proto='relay'
+		uci add_list network.stabridge.network='lan'
+		uci add_list network.stabridge.network='wwan'
+		fw_zone_add_net "$lan_z" wwan
+		fw_zone_add_net "$lan_z" stabridge
+
+		save_orig_leasetime
+		uci set dhcp.lan.leasetime='2m'
+		if [ "$same_sta" = "1" ]; then
+			wwan_ip_now=$(get_wwan_ip)
+			[ -n "$wwan_ip_now" ] && uci set "network.stabridge.ipaddr=$wwan_ip_now"
+			uci set dhcp.lan.ignore='1'
+		else
+			uci -q delete dhcp.lan.ignore || true
+		fi
+		need_relayd=1
+	else
+		# Router / NAT (onerilen, en kararli)
+		uci -q delete network.lan.ipaddr || true
+		uci add_list "network.lan.ipaddr=$rep_lan_ip"
+		fw_zone_add_net "$wan_z" wwan
+		uci -q delete dhcp.lan.ignore || true
+		restore_orig_leasetime
+	fi
+
+	if [ -n "$(uci -q get dhcp.@dnsmasq[0])" ]; then
+		if [ "$rep_disable_rebind" = "1" ]; then
+			uci set dhcp.@dnsmasq[0].rebind_protection='0'
+		else
+			uci set dhcp.@dnsmasq[0].rebind_protection='1'
+		fi
+	fi
+
+	# Wi-Fi ayarlari: Varsayilan ayri radyo (en kararli) -> Uplink STA, diger radyo AP
+	# Kullanicinin elle sabitledigi kanali ezme; yalnizca bossa 'auto' ata.
+	set_radio_country_if_empty "$rep_uplink_radio"
+	set_radio_country_if_empty "$rep_ap_radio"
+	[ -n "$(uci -q get wireless.${rep_uplink_radio})" ] && uci set "wireless.${rep_uplink_radio}.disabled=0"
+	if [ -n "$(uci -q get wireless.${rep_uplink_radio})" ] && [ -z "$(uci -q get wireless.${rep_uplink_radio}.channel)" ]; then
+		uci set "wireless.${rep_uplink_radio}.channel=auto"
+	fi
+	[ -n "$(uci -q get wireless.radio1)" ] && uci set wireless.radio1.acs_exclude_dfs='1'
+	[ -n "$(uci -q get wireless.${rep_ap_radio})" ] && uci set "wireless.${rep_ap_radio}.disabled=0"
+
+	if [ -n "$rep_ssid" ]; then
+		if [ "$rep_enc" != "none" ] && [ "${#rep_key}" -lt 8 ]; then
+			logger -t econet-mode "UYARI: rep_key 8 karakterden kisa; econet_rep_sta olusturulmadi."
+		else
+			uci set wireless.econet_rep_sta='wifi-iface'
+			uci set "wireless.econet_rep_sta.device=$rep_uplink_radio"
+			uci set wireless.econet_rep_sta.network='wwan'
+			uci set wireless.econet_rep_sta.mode='sta'
+			uci set "wireless.econet_rep_sta.ssid=$rep_ssid"
+			uci set "wireless.econet_rep_sta.encryption=$rep_enc"
+			if [ -n "$rep_bssid" ]; then
+				uci set "wireless.econet_rep_sta.bssid=$rep_bssid"
+			fi
+			if [ "$rep_enc" != "none" ] && [ -n "$rep_key" ]; then
+				uci set "wireless.econet_rep_sta.key=$rep_key"
+			fi
+		fi
+	fi
+
+	if [ -n "$rep_ap_ssid" ]; then
+		if [ "$rep_ap_enc" != "none" ] && [ "${#rep_ap_key}" -lt 8 ]; then
+			logger -t econet-mode "UYARI: rep_ap_key 8 karakterden kisa; ozel AP olusturulmadi."
+		elif [ "$(ssid_byte_len "$rep_ap_ssid")" -gt 32 ]; then
+			logger -t econet-mode "UYARI: rep_ap_ssid 32 bayti asiyor; ozel AP olusturulmadi."
+		else
+			[ -n "$(uci -q get wireless.default_radio0)" ] && uci set wireless.default_radio0.disabled='1'
+			[ -n "$(uci -q get wireless.default_radio1)" ] && uci set wireless.default_radio1.disabled='1'
+			uci set econet_mode.device._rep_hid_defaults='1'
+
+			uci set wireless.econet_rep_ap='wifi-iface'
+			uci set "wireless.econet_rep_ap.device=$rep_ap_radio"
+			uci set wireless.econet_rep_ap.network='lan'
+			uci set wireless.econet_rep_ap.mode='ap'
+			uci set "wireless.econet_rep_ap.ssid=$rep_ap_ssid"
+			uci set "wireless.econet_rep_ap.encryption=$rep_ap_enc"
+			if [ "$rep_ap_enc" != "none" ] && [ -n "$rep_ap_key" ]; then
+				uci set "wireless.econet_rep_ap.key=$rep_ap_key"
+			fi
+
+			if [ "$rep_dual_ap" = "1" ]; then
+				ext_ssid="${rep_ap_ssid}_EXT"
+				if [ "$(ssid_byte_len "$ext_ssid")" -le 32 ]; then
+					uci set wireless.econet_rep_ap2='wifi-iface'
+					uci set "wireless.econet_rep_ap2.device=$rep_uplink_radio"
+					uci set wireless.econet_rep_ap2.network='lan'
+					uci set wireless.econet_rep_ap2.mode='ap'
+					uci set "wireless.econet_rep_ap2.ssid=$ext_ssid"
+					uci set "wireless.econet_rep_ap2.encryption=$rep_ap_enc"
+					if [ "$rep_ap_enc" != "none" ] && [ -n "$rep_ap_key" ]; then
+						uci set "wireless.econet_rep_ap2.key=$rep_ap_key"
+					fi
+				else
+					logger -t econet-mode "UYARI: '$ext_ssid' 32 bayti astigi icin econet_rep_ap2 olusturulmadi."
+				fi
+			fi
+		fi
+	elif [ "$rep_dual_ap" != "1" ]; then
+		uplink_def="default_${rep_uplink_radio}"
+		if [ -n "$(uci -q get wireless.${uplink_def})" ] && [ "$(uci -q get wireless.${uplink_def}.disabled)" != "1" ]; then
+			uci set "wireless.${uplink_def}.disabled=1"
+			uci set "econet_mode.device._rep_hid_uplink_default=$uplink_def"
+		fi
+	fi
+
+	uci set econet_qos.global.role='ap'
+else
+	# DSL Ana Modem modu
+	cleanup_repeater_sections "$lan_z" "$wan_z"
+	uci -q delete network.lan.ipaddr || true
+	uci add_list "network.lan.ipaddr=$dsl_ip"
+	uci -q delete network.lan.gateway || true
+	uci -q delete network.lan.dns || true
+	[ "$(uci -q get network.wan.proto)" = "pppoe" ] || uci set network.wan.proto='pppoe'
+	uci set network.wan.auto='1'
+	uci set network.wan6.auto='1'
+
+	uci -q delete dhcp.lan.ignore || true
+	uci set dhcp.lan.ra='server'
+	uci set dhcp.lan.dhcpv6='server'
+	[ -n "$(uci -q get dhcp.@dnsmasq[0])" ] && uci set dhcp.@dnsmasq[0].rebind_protection='1'
+
+	uci set econet_qos.global.role='main'
+fi
+
+uci commit network
+uci commit dhcp
+uci commit firewall
+uci commit wireless
+uci commit econet_qos
+uci commit econet_mode
+
+apply_services() {
+	/etc/init.d/network reload >/dev/null 2>&1 || true
+	/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+	/etc/init.d/odhcpd reload >/dev/null 2>&1 || true
+
+	if [ "$need_relayd" = "1" ]; then
+		/etc/init.d/relayd enable >/dev/null 2>&1 || true
+		sleep 2
+		if is_wwan_up; then
+			wwan_ip=$(get_wwan_ip)
+			net_dirty=0
+			if [ "$(uci -q get network.lan.ipaddr)" != "$rep_lan_ip" ]; then
+				uci -q delete network.lan.ipaddr || true
+				uci add_list "network.lan.ipaddr=$rep_lan_ip"
+				net_dirty=1
+			fi
+			if [ -n "$wwan_ip" ] && [ "$(uci -q get network.stabridge.ipaddr)" != "$wwan_ip" ]; then
+				uci set "network.stabridge.ipaddr=$wwan_ip"
+				net_dirty=1
+			fi
+			if [ "$net_dirty" = "1" ]; then
+				uci commit network
+				/etc/init.d/network reload >/dev/null 2>&1 || true
+				sleep 2
+			fi
+			if [ "$(uci -q get dhcp.lan.ignore)" != "1" ]; then
+				uci set dhcp.lan.ignore='1'
+				uci set dhcp.lan.ra='disabled'
+				uci set dhcp.lan.dhcpv6='disabled'
+				uci commit dhcp
+				/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+				/etc/init.d/odhcpd reload >/dev/null 2>&1 || true
+			fi
+			if [ -n "$wwan_ip" ] && ! relayd_running_with_ip "$wwan_ip"; then
+				/etc/init.d/relayd restart >/dev/null 2>&1 || true
+			fi
+			gw_now=$(ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@.route[0].nexthop' 2>/dev/null)
+			if [ -z "$gw_now" ] || [ "$gw_now" = "0.0.0.0" ]; then
+				gw_now=$(printf '%s' "$wwan_ip" | cut -d/ -f1 | awk -F. 'NF==4 {print $1"."$2"."$3".1"}')
+			fi
+			[ -n "$gw_now" ] && ( ping -c 1 -W 1 "$gw_now" >/dev/null 2>&1 || true ) 8>&- &
+			# Router/NAT veya DSL -> relayd gecisinde istemcilerin ust modemden IP almasi icin port yenile
+			if [ "$prev_dhcp_ignore" != "1" ]; then
+				btoken="$$.$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
+				echo "$btoken" > "$BOUNCE_FLAG"
+				(
+					sleep 5
+					mkdir -p /var/lock
+					exec 8>"$LOCK_FILE"
+					acquire_lock 8 20 || exit 0
+					[ -f "$BOUNCE_FLAG" ] || exit 0
+					[ "$(cat "$BOUNCE_FLAG" 2>/dev/null)" = "$btoken" ] || exit 0
+					[ "$(uci -q get econet_mode.device.mode)" = "repeater" ] || exit 0
+					[ "$(uci -q get econet_mode.device.rep_bridge_type || echo router)" = "relay" ] || exit 0
+					if is_wwan_up; then
+						bounce_lan_ports
+					fi
+					rm -f "$BOUNCE_FLAG"
+				) 8>&- >/dev/null 2>&1 &
+			fi
+		else
+			/etc/init.d/relayd stop >/dev/null 2>&1 || true
+			if [ -n "$rep_ssid" ]; then
+				token="$$.$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
+				echo "$token" > "$MODE_RECOVER_FLAG"
+				(
+					sleep 25
+					mkdir -p /var/lock
+					exec 8>"$LOCK_FILE"
+					acquire_lock 8 20 || exit 0
+					[ -f "$MODE_RECOVER_FLAG" ] || exit 0
+					[ "$(cat "$MODE_RECOVER_FLAG" 2>/dev/null)" = "$token" ] || exit 0
+					[ "$(uci -q get econet_mode.device.mode)" = "repeater" ] || exit 0
+					[ "$(uci -q get econet_mode.device.rep_bridge_type || echo router)" = "relay" ] || exit 0
+					if ! is_wwan_up; then
+						if [ "$(uci -q get network.lan.ipaddr)" != "$rep_lan_ip" ]; then
+							uci -q delete network.lan.ipaddr || true
+							uci add_list "network.lan.ipaddr=$rep_lan_ip"
+							uci commit network
+							/etc/init.d/network reload >/dev/null 2>&1 || true
+							/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+							sleep 1
+							bounce_lan_ports
+						fi
+					fi
+					rm -f "$MODE_RECOVER_FLAG"
+				) 8>&- >/dev/null 2>&1 &
+			fi
+		fi
+	else
+		/etc/init.d/relayd stop >/dev/null 2>&1 || true
+		/etc/init.d/relayd disable >/dev/null 2>&1 || true
+		# relayd (veya DHCP kapali mod) -> Router/NAT veya DSL gecisinde istemcilerin yeni IP almasi icin port yenile
+		if [ "$mode" != "ap" ] && { [ "$prev_was_relay" = "1" ] || [ "$prev_dhcp_ignore" = "1" ]; }; then
+			btoken="$$.$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
+			echo "$btoken" > "$MODE_BOUNCE_FLAG"
+			(
+				sleep 4
+				mkdir -p /var/lock
+				exec 8>"$LOCK_FILE"
+				acquire_lock 8 20 || exit 0
+				[ -f "$MODE_BOUNCE_FLAG" ] || exit 0
+				[ "$(cat "$MODE_BOUNCE_FLAG" 2>/dev/null)" = "$btoken" ] || exit 0
+				bounce_lan_ports
+				rm -f "$MODE_BOUNCE_FLAG"
+			) 8>&- >/dev/null 2>&1 &
+		fi
+	fi
+
+	/etc/init.d/econet-qos reload >/dev/null 2>&1 || true
+}
+
+# HTTP/ubus cevabi tarayiciya ulassin diye servis yenilemesini 1 sn sonra arka planda uygula
+if [ "$1" = "async" ]; then
+	(
+		sleep 1
+		mkdir -p /var/lock
+		exec 8>"$LOCK_FILE"
+		acquire_lock 8 20 || exit 1
+		apply_services
+	) 8>&- >/dev/null 2>&1 &
+else
+	apply_services
+fi

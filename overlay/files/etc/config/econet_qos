@@ -1,0 +1,9 @@
+config econet_qos 'global'
+	option enabled '0'
+	option role 'main'
+	option dl_kbps '70000'
+	option ul_kbps '16500'
+	option wifi_cap_en '1'
+	option wifi_5g_kbps '12000'
+	option wifi_2g_kbps '8000'
+

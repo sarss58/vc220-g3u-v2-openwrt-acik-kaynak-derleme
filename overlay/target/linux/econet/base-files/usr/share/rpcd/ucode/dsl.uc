@@ -131,6 +131,18 @@ const methods = {
 					 mode_num == 13 || mode_num == 14 || mode_num == 15 || mode_num == 16);
 
 			const fw_full = m.fw_ver ? (m.hw_ver ? `${m.fw_ver} (${m.hw_ver})` : m.fw_ver) : null;
+			const vendor = (up && m.xtuc_vendor && m.xtuc_vendor != 'Unknow' && m.xtuc_vendor != 'Unknown')
+				? m.xtuc_vendor : null;
+			const bitswap_ds = (m.bitswap_ds == '1') ? true : ((m.bitswap_ds == '0') ? false : null);
+			const bitswap_us = (m.bitswap_us == '1') ? true : ((m.bitswap_us == '0') ? false : null);
+			const ra_ds = (up && m.ra_mode_ds) ? m.ra_mode_ds : null;
+			const inp_ds = (up && m.inp_ds_valid == '1') ? (to_int(m.inp_ds_h, 0) / 100.0) : null;
+			const inp_us = (up && m.inp_us_valid == '1') ? (to_int(m.inp_us_h, 0) / 100.0) : null;
+			const mgcnt_ok = (up && m.mgcnt_valid == '1');
+			const fecs_near = mgcnt_ok ? to_int(m.fecs_near, null) : null;
+			const fecs_far  = mgcnt_ok ? to_int(m.fecs_far, null) : null;
+			const los_near  = mgcnt_ok ? to_int(m.los_near, null) : null;
+			const los_far   = mgcnt_ok ? to_int(m.los_far, null) : null;
 
 			return {
 				api_version: 'ecnt-dmt-6.12',
@@ -144,12 +156,15 @@ const methods = {
 				annex: annex_str,
 				power_state: up ? 'L0 - Synchronized' : 'L3 - No power',
 				atu_c: {
-					vendor: null,
+					vendor: vendor,
 					vendor_id: null
 				},
 				downstream: up ? {
 					data_rate: rate_ds,
 					attndr: att_ds > 0 ? att_ds : null,
+					bitswap: bitswap_ds,
+					ra_mode: ra_ds,
+					inp: inp_ds,
 					snr: to_int(m.snr_ds_tenth_db, 0) / 10.0,
 					latn: to_int(m.latn_ds_tenth_db, 0) / 10.0,
 					actatp: to_int(m.actatp_ds_tenth_dbm, 0) / 10.0,
@@ -161,6 +176,8 @@ const methods = {
 				upstream: up ? {
 					data_rate: rate_us,
 					attndr: att_us > 0 ? att_us : null,
+					bitswap: bitswap_us,
+					inp: inp_us,
 					snr: to_int(m.snr_us_tenth_db, 0) / 10.0,
 					latn: to_int(m.latn_us_tenth_db, 0) / 10.0,
 					actatp: to_int(m.actatp_us_tenth_dbm, 0) / 10.0,
@@ -171,17 +188,20 @@ const methods = {
 				},
 				errors: {
 					near: {
+						fecs: fecs_near,
 						es: to_int(m.es_ds, 0),
 						ses: to_int(m.ses_ds, 0),
-						loss: to_int(m.lof, 0),
+						loss: los_near,
 						uas: to_int(m.uas_ds, 0),
 						cv_c: near_crc,
 						fec_c: near_fec,
 						hec: near_hec
 					},
 					far: {
+						fecs: fecs_far,
 						es: to_int(m.es_us, 0),
 						ses: to_int(m.ses_us, 0),
+						loss: los_far,
 						uas: to_int(m.uas_us, 0),
 						cv_c: far_crc,
 						fec_c: far_fec,

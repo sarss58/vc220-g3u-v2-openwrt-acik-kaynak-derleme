@@ -1,0 +1,20 @@
+#!/bin/sh
+# Ilk acilista ulke kodunu varsayilan TR (Turkiye) ve kanal genisligini yuksek hiz uyumlu ayarlar.
+# Kullanici isterse Ag -> Hizli Wi-Fi veya Ag -> Kablosuz sayfasindan degistirebilir.
+
+if uci -q get wireless.radio0 >/dev/null 2>&1; then
+	[ -n "$(uci -q get wireless.radio0.country)" ] || uci set wireless.radio0.country='TR'
+	# MT7603E (2.4 GHz) yogun ortamda HT40 ile Beacon stuck / MCU hang uretebildigi icin
+	# mevcut HT20 secimini ezme; yalnizca bos ise guvenli HT20 ata.
+	[ -z "$(uci -q get wireless.radio0.htmode)" ] && uci set wireless.radio0.htmode='HT20'
+fi
+
+if uci -q get wireless.radio1 >/dev/null 2>&1; then
+	[ -n "$(uci -q get wireless.radio1.country)" ] || uci set wireless.radio1.country='TR'
+	[ -z "$(uci -q get wireless.radio1.htmode)" ] && uci set wireless.radio1.htmode='VHT80'
+	# MT7663 surucusu DFS radar algilama desteklemedigi icin ACS yalnizca DFS disi kanallari (36-48) secsin.
+	uci set wireless.radio1.acs_exclude_dfs='1'
+fi
+
+uci commit wireless 2>/dev/null || true
+exit 0

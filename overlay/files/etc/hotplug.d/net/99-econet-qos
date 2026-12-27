@@ -1,0 +1,8 @@
+#!/bin/sh
+[ "$ACTION" = "add" ] || exit 0
+[ -f /var/run/econet_qos.state ] || exit 0
+case "$DEVICENAME" in
+	eth0|eth1|phy*-ap*)
+		/etc/init.d/econet-qos boot >/dev/null 2>&1 || true
+		;;
+esac

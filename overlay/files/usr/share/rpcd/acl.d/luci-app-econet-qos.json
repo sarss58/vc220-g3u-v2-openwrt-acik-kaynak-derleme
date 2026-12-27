@@ -1,0 +1,24 @@
+{
+	"luci-app-econet-qos": {
+		"description": "EcoNet Hibrit QoS ve Oyun Modu yonetimi",
+		"read": {
+			"file": {
+				"/var/run/econet_qos.state": [ "read" ],
+				"/tmp/dhcp.leases": [ "read" ],
+				"/proc/net/arp": [ "read" ]
+			},
+			"uci": [ "econet_qos" ],
+			"ubus": {
+				"file": [ "read" ],
+				"uci": [ "get" ]
+			}
+		},
+		"write": {
+			"uci": [ "econet_qos" ],
+			"ubus": {
+				"rc": [ "init" ],
+				"uci": [ "set", "commit", "apply", "confirm" ]
+			}
+		}
+	}
+}

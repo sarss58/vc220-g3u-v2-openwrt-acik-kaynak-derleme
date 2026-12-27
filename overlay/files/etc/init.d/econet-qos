@@ -1,0 +1,329 @@
+#!/bin/sh /etc/rc.common
+START=99
+USE_PROCD=1
+
+STATE_FILE="/var/run/econet_qos.state"
+MANGLE_NFT="/usr/share/nftables.d/chain-pre/mangle_forward/20-econet-qos.nft"
+
+service_triggers() {
+	procd_add_reload_trigger "econet_qos"
+}
+
+find_manual_static_ip() {
+	local mac="$1"
+	for s in $(uci -q show dhcp | awk -F. '/=host$/ && $2!="econet_vip" {gsub(/=host$/,"",$2); print $2}'); do
+		local smac
+		smac=$(uci -q get "dhcp.${s}.mac" | tr 'A-Z' 'a-z')
+		if echo "$smac" | grep -qw "$mac"; then
+			uci -q get "dhcp.${s}.ip"
+			return 0
+		fi
+	done
+}
+
+sync_vip_static_lease() {
+	local mac="$1"
+	local name="$2"
+	local cur_ip="$3"
+	local manual_ip old_mac old_ip
+
+	if [ -z "$mac" ]; then
+		if [ -n "$(uci -q get dhcp.econet_vip)" ]; then
+			uci -q delete dhcp.econet_vip
+			uci commit dhcp
+			/etc/init.d/dnsmasq reload >/dev/null 2>&1 &
+		fi
+		echo ""
+		return 0
+	fi
+
+	manual_ip=$(find_manual_static_ip "$mac")
+	if [ -n "$manual_ip" ]; then
+		if [ -n "$(uci -q get dhcp.econet_vip)" ]; then
+			uci -q delete dhcp.econet_vip
+			uci commit dhcp
+			/etc/init.d/dnsmasq reload >/dev/null 2>&1 &
+		fi
+		echo "$manual_ip"
+		return 0
+	fi
+
+	[ -n "$cur_ip" ] || cur_ip=$(uci -q get dhcp.econet_vip.ip)
+	if [ -z "$cur_ip" ]; then
+		echo ""
+		return 0
+	fi
+
+	old_mac=$(uci -q get dhcp.econet_vip.mac | tr 'A-Z' 'a-z')
+	old_ip=$(uci -q get dhcp.econet_vip.ip)
+	if [ "$old_mac" != "$mac" ] || [ "$old_ip" != "$cur_ip" ]; then
+		uci set dhcp.econet_vip='host'
+		uci set dhcp.econet_vip.mac="$mac"
+		uci set dhcp.econet_vip.ip="$cur_ip"
+		uci set dhcp.econet_vip.dns='1'
+		if [ -n "$name" ]; then
+			uci set dhcp.econet_vip.name="$name"
+		else
+			uci -q delete dhcp.econet_vip.name || true
+		fi
+		uci commit dhcp
+		/etc/init.d/dnsmasq reload >/dev/null 2>&1 &
+	fi
+	echo "$cur_ip"
+}
+
+resolve_vip_mac() {
+	local mac="$1"
+	local ip=""
+	[ -n "$mac" ] || return 0
+	ip=$(awk -v m="$mac" 'tolower($2)==m {print $3; exit}' /tmp/dhcp.leases 2>/dev/null)
+	[ -n "$ip" ] || ip=$(awk -v m="$mac" 'NR>1 && tolower($4)==m && $6=="br-lan" && $3!="0x0" {print $1; exit}' /proc/net/arp 2>/dev/null)
+	[ -n "$ip" ] || ip=$(uci -q get dhcp.econet_vip.ip)
+	echo "$ip"
+}
+
+resolve_vip_name() {
+	local mac="$1"
+	local name=""
+	[ -n "$mac" ] || return 0
+	name=$(awk -v m="$mac" 'tolower($2)==m && $4!="*" {print $4; exit}' /tmp/dhcp.leases 2>/dev/null)
+	[ -n "$name" ] || name=$(uci -q get dhcp.econet_vip.name)
+	echo "$name"
+}
+
+write_mangle_rules() {
+	local vip_ip="$1"
+	{
+		echo "# Econet VC220-G3u v2 Hibrit QoS V3.6 (Zero-Drop Asimetrik)"
+		echo "meta l4proto icmp ip dscp set cs6 ct mark set ct mark | 0x1"
+		echo "meta l4proto ipv6-icmp ip6 dscp set cs6 ct mark set ct mark | 0x1"
+		echo "udp dport { 53, 123, 3478-3497, 5060, 5061, 50000-50100 } ip dscp set ef ct mark set ct mark | 0x1"
+		echo "udp dport { 53, 123, 3478-3497, 5060, 5061, 50000-50100 } ip6 dscp set ef ct mark set ct mark | 0x1"
+		echo "udp dport { 3074, 3659, 5000-5500, 6150, 7000-9000, 14000-14024, 27000-27200, 30000-35000 } ip dscp set cs4 ct mark set ct mark | 0x1"
+		echo "udp dport { 3074, 3659, 5000-5500, 6150, 7000-9000, 14000-14024, 27000-27200, 30000-35000 } ip6 dscp set cs4 ct mark set ct mark | 0x1"
+		echo "tcp dport 22 ip dscp set cs3 ct mark set ct mark | 0x1"
+		echo "tcp dport 22 ip6 dscp set cs3 ct mark set ct mark | 0x1"
+		# Yalnizca LAN kaynakli web-disi gercek zamanli paketleri muaf tut (CDN AF21/CS2/CS3 indirmelerini PPE'den banlama!)
+		echo "iifname \"br-lan\" udp dport != { 80, 443 } ip dscp { cs5, va, ef, cs6, cs7 } ct mark set ct mark | 0x1"
+		echo "iifname \"br-lan\" udp dport != { 80, 443 } ip6 dscp { cs5, va, ef, cs6, cs7 } ct mark set ct mark | 0x1"
+		if [ -n "$vip_ip" ]; then
+			echo "ip saddr $vip_ip meta l4proto udp udp dport != { 80, 443 } ip dscp set cs5 ct mark set ct mark | 0x1"
+			echo "ip daddr $vip_ip meta l4proto udp udp sport != { 80, 443 } ip dscp set cs5 ct mark set ct mark | 0x1"
+			echo "ip saddr $vip_ip meta l4proto tcp ct bytes <= 32768 ip dscp cs0 ip dscp set cs3"
+			echo "ip daddr $vip_ip meta l4proto tcp ct bytes <= 32768 ip dscp cs0 ip dscp set cs3"
+		fi
+		# Kucuk interaktif akislar (TLS el sikismasi, HTTPS/API ping <=32KB) -> CS3; toplu >262KB -> CS1
+		echo "meta l4proto tcp ct bytes <= 32768 ip dscp cs0 ip dscp set cs3"
+		echo "meta l4proto tcp ct bytes <= 32768 ip6 dscp cs0 ip6 dscp set cs3"
+		echo "meta l4proto udp udp dport { 80, 443 } ct bytes <= 32768 ip dscp cs0 ip dscp set cs3"
+		echo "meta l4proto udp udp dport { 80, 443 } ct bytes <= 32768 ip6 dscp cs0 ip6 dscp set cs3"
+		echo "meta l4proto udp udp sport { 80, 443 } ct bytes <= 32768 ip dscp cs0 ip dscp set cs3"
+		echo "meta l4proto udp udp sport { 80, 443 } ct bytes <= 32768 ip6 dscp cs0 ip6 dscp set cs3"
+		echo "meta l4proto udp udp dport != { 80, 443 } udp sport != { 80, 443 } ct bytes <= 4194304 ip dscp cs0 ip dscp set cs3"
+		echo "meta l4proto udp udp dport != { 80, 443 } udp sport != { 80, 443 } ct bytes <= 4194304 ip6 dscp cs0 ip6 dscp set cs3"
+		echo "meta l4proto tcp ct mark & 0x1 == 0 ct bytes > 262144 ip dscp cs0 ip dscp set cs1"
+		echo "meta l4proto tcp ct mark & 0x1 == 0 ct bytes > 262144 ip6 dscp cs0 ip6 dscp set cs1"
+		echo "meta l4proto udp udp dport { 80, 443 } ct mark & 0x1 == 0 ct bytes > 262144 ip dscp cs0 ip dscp set cs1"
+		echo "meta l4proto udp udp sport { 80, 443 } ct mark & 0x1 == 0 ct bytes > 262144 ip dscp cs0 ip dscp set cs1"
+		echo "meta l4proto udp udp dport != { 80, 443 } udp sport != { 80, 443 } ct mark & 0x1 == 0 ct bytes > 4194304 ip dscp cs0 ip dscp set cs1"
+	} > "$MANGLE_NFT"
+}
+
+apply_wifi_shaper() {
+	local dev="$1"
+	local kbps="$2"
+	ip link show "$dev" >/dev/null 2>&1 || return 0
+	if [ "$kbps" -gt 0 ] 2>/dev/null; then
+		tc qdisc del dev "$dev" root 2>/dev/null || true
+		tc qdisc replace dev "$dev" root handle 1: tbf rate "${kbps}kbit" burst 16kb latency 20ms 2>/dev/null || true
+		tc qdisc replace dev "$dev" parent 1:1 fq_codel limit 1024 flows 1024 target 5ms interval 100ms ecn 2>/dev/null || true
+	else
+		tc qdisc replace dev "$dev" root fq_codel 2>/dev/null || tc qdisc del dev "$dev" root 2>/dev/null || true
+	fi
+}
+
+apply_qos() {
+	local enabled role dl_kbps ul_kbps vip_mac vip_ip vip_name aql_low aql_high bql0_min bql0_max
+	local wifi_cap_en wifi_5g_kbps wifi_2g_kbps q1_rate
+	local guard_st cake_dev="eth1"
+
+	config_load econet_qos
+	config_get enabled global enabled 1
+	config_get role global role main
+	config_get dl_kbps global dl_kbps 70000
+	config_get ul_kbps global ul_kbps 16500
+	config_get vip_mac global vip_mac ""
+	config_get wifi_cap_en global wifi_cap_en 1
+	config_get wifi_5g_kbps global wifi_5g_kbps 12000
+	config_get wifi_2g_kbps global wifi_2g_kbps 8000
+
+	[ -n "$wifi_5g_kbps" ] || wifi_5g_kbps=12000
+	[ -n "$wifi_2g_kbps" ] || wifi_2g_kbps=8000
+
+	vip_mac=$(echo "$vip_mac" | tr 'A-Z' 'a-z')
+	vip_ip=$(resolve_vip_mac "$vip_mac")
+	vip_name=$(resolve_vip_name "$vip_mac")
+
+	[ -n "$dl_kbps" ] || dl_kbps=70000
+	[ -n "$ul_kbps" ] || ul_kbps=16500
+	q1_rate=$((ul_kbps + 1500))
+
+	if [ "$role" = "main" ] && [ "$enabled" = "1" ]; then
+		aql_low=2500
+		aql_high=8500
+		bql0_min=32768
+		bql0_max=131072
+	else
+		aql_low=5000
+		aql_high=12000
+		bql0_min=16384
+		bql0_max=262144
+	fi
+
+	if [ -w /sys/class/net/eth0/queues/tx-0/byte_queue_limits/limit_min ]; then
+		echo "$bql0_min" > /sys/class/net/eth0/queues/tx-0/byte_queue_limits/limit_min
+		echo "$bql0_max" > /sys/class/net/eth0/queues/tx-0/byte_queue_limits/limit_max
+	fi
+
+	for phy in /sys/kernel/debug/ieee80211/phy*; do
+		[ -w "$phy/aql_txq_limit" ] || continue
+		for ac in 0 1 2 3; do
+			echo "$ac $aql_low $aql_high" > "$phy/aql_txq_limit"
+		done
+	done
+
+	if [ "$role" = "main" ]; then
+		vip_ip=$(sync_vip_static_lease "$vip_mac" "$vip_name" "$vip_ip")
+		sysctl -w net.netfilter.nf_conntrack_acct=1 >/dev/null 2>&1 || true
+		[ -w /sys/module/econet_eth/parameters/ppe_wan_dp ] && echo 6 > /sys/module/econet_eth/parameters/ppe_wan_dp
+		[ -w /sys/module/econet_eth/parameters/ppe_lan_dp ] && echo 3 > /sys/module/econet_eth/parameters/ppe_lan_dp
+		[ -w /sys/module/econet_eth/parameters/ppe_wan_qid ] && echo 0 > /sys/module/econet_eth/parameters/ppe_wan_qid
+		[ -w /sys/module/econet_eth/parameters/ppe_lan_qid ] && echo 0 > /sys/module/econet_eth/parameters/ppe_lan_qid
+
+		if [ "$enabled" = "1" ]; then
+			# QDMA0: Indirme (burst_scale=1 + %100 margin yumusak AQM -> sifir RTO)
+			if [ -w /sys/kernel/debug/econet_eth/qdma0/qos ]; then
+				echo "aqm on" > /sys/kernel/debug/econet_eth/qdma0/qos
+				echo "rate $dl_kbps 1" > /sys/kernel/debug/econet_eth/qdma0/qos
+			fi
+			# QDMA1: CAKE'ten 1.5M yukari + AQM kapali (cakisma/cift kuyruk yok)
+			if [ -w /sys/kernel/debug/econet_eth/qdma1/qos ]; then
+				echo "aqm off" > /sys/kernel/debug/econet_eth/qdma1/qos
+				echo "rate $q1_rate 1" > /sys/kernel/debug/econet_eth/qdma1/qos
+			fi
+
+			tc qdisc replace dev eth0 root fq_codel target 30ms interval 150ms ecn 2>/dev/null || true
+
+			if [ -w /sys/class/net/eth1/queues/tx-0/byte_queue_limits/limit_min ]; then
+				echo 16384 > /sys/class/net/eth1/queues/tx-0/byte_queue_limits/limit_min
+				echo 65536 > /sys/class/net/eth1/queues/tx-0/byte_queue_limits/limit_max
+			fi
+
+			if ip link show pppoe-wan >/dev/null 2>&1; then
+				cake_dev="pppoe-wan"
+				tc qdisc replace dev eth1 root pfifo limit 512 2>/dev/null || tc qdisc del dev eth1 root 2>/dev/null || true
+				tc qdisc replace dev pppoe-wan root cake bandwidth "${ul_kbps}kbit" diffserv3 triple-isolate nonat nowash ack-filter split-gso rtt 100ms noatm overhead 34 mpu 64 2>/dev/null || \
+					tc qdisc replace dev pppoe-wan root fq_pie limit 1024 flows 1024 target 5ms ecn 2>/dev/null || true
+			else
+				cake_dev="eth1"
+				tc qdisc replace dev eth1 root cake bandwidth "${ul_kbps}kbit" diffserv3 triple-isolate nonat nowash ack-filter split-gso rtt 100ms noatm overhead 30 mpu 64 2>/dev/null || \
+					tc qdisc replace dev eth1 root fq_pie limit 1024 flows 1024 target 5ms ecn 2>/dev/null || true
+			fi
+
+			if [ "$wifi_cap_en" = "1" ]; then
+				apply_wifi_shaper phy1-ap0 "$wifi_5g_kbps"
+				apply_wifi_shaper phy0-ap0 "$wifi_2g_kbps"
+			else
+				apply_wifi_shaper phy1-ap0 0
+				apply_wifi_shaper phy0-ap0 0
+			fi
+
+			write_mangle_rules "$vip_ip"
+		else
+			[ -w /sys/kernel/debug/econet_eth/qdma0/qos ] && echo "rate 0 0" > /sys/kernel/debug/econet_eth/qdma0/qos
+			[ -w /sys/kernel/debug/econet_eth/qdma1/qos ] && echo "rate 0 1" > /sys/kernel/debug/econet_eth/qdma1/qos
+			tc qdisc del dev eth0 root 2>/dev/null || true
+			tc qdisc replace dev eth0 root fq_codel 2>/dev/null || true
+			apply_wifi_shaper phy1-ap0 0
+			apply_wifi_shaper phy0-ap0 0
+
+			if [ -w /sys/class/net/eth1/queues/tx-0/byte_queue_limits/limit_min ]; then
+				echo 16384 > /sys/class/net/eth1/queues/tx-0/byte_queue_limits/limit_min
+				echo 262144 > /sys/class/net/eth1/queues/tx-0/byte_queue_limits/limit_max
+			fi
+
+			tc qdisc del dev pppoe-wan root 2>/dev/null || true
+			tc qdisc del dev eth1 root 2>/dev/null || true
+			tc qdisc replace dev eth1 root fq_codel 2>/dev/null || true
+			rm -f "$MANGLE_NFT"
+		fi
+
+		if [ "$1" != "boot" ]; then
+			nft flush chain inet fw4 mangle_forward 2>/dev/null || true
+			if [ "$enabled" = "1" ] && [ -f "$MANGLE_NFT" ]; then
+				awk '!/^#/ && NF {print "add rule inet fw4 mangle_forward " $0}' "$MANGLE_NFT" | nft -f - 2>/dev/null || true
+			fi
+			nft add rule inet fw4 mangle_forward 'iifname { "eth1.35", "pppoe-wan" } tcp flags & (fin | syn | rst) == syn tcp option maxseg size set rt mtu comment "!fw4: Zone wan IPv4/IPv6 ingress MTU fixing"' 2>/dev/null || true
+		fi
+		[ -x /etc/econet-qos-fw4.sh ] && /etc/econet-qos-fw4.sh
+	else
+		# AP veya Kablosuz Kopru rolune gecildiginde ana modem QoS/QDMA/Wi-Fi limitlerini temizle
+		had_mangle=0
+		[ -f "$MANGLE_NFT" ] && had_mangle=1
+		rm -f "$MANGLE_NFT"
+		if [ -w /sys/kernel/debug/econet_eth/qdma0/qos ]; then
+			echo "aqm off" > /sys/kernel/debug/econet_eth/qdma0/qos
+			echo "rate 0 0" > /sys/kernel/debug/econet_eth/qdma0/qos
+		fi
+		if [ -w /sys/kernel/debug/econet_eth/qdma1/qos ]; then
+			echo "aqm off" > /sys/kernel/debug/econet_eth/qdma1/qos
+			echo "rate 0 1" > /sys/kernel/debug/econet_eth/qdma1/qos
+		fi
+		tc qdisc del dev eth0 root 2>/dev/null || true
+		tc qdisc replace dev eth0 root fq_codel 2>/dev/null || true
+		if [ -w /sys/class/net/eth1/queues/tx-0/byte_queue_limits/limit_min ]; then
+			echo 16384 > /sys/class/net/eth1/queues/tx-0/byte_queue_limits/limit_min
+			echo 262144 > /sys/class/net/eth1/queues/tx-0/byte_queue_limits/limit_max
+		fi
+		tc qdisc del dev pppoe-wan root 2>/dev/null || true
+		tc qdisc del dev eth1 root 2>/dev/null || true
+		tc qdisc replace dev eth1 root fq_codel 2>/dev/null || true
+		apply_wifi_shaper phy1-ap0 0
+		apply_wifi_shaper phy0-ap0 0
+		if [ "$had_mangle" = "1" ] && [ "$1" != "boot" ]; then
+			/etc/init.d/firewall reload >/dev/null 2>&1 || true
+		else
+			[ -x /etc/econet-qos-fw4.sh ] && /etc/econet-qos-fw4.sh
+		fi
+	fi
+
+	pidof econet-guard >/dev/null 2>&1 && guard_st="aktif" || guard_st="kapali"
+	{
+		echo "role=$role"
+		echo "enabled=$enabled"
+		echo "vip_mac=$vip_mac"
+		echo "vip_ip=$vip_ip"
+		echo "vip_name=$vip_name"
+		echo "aql=${aql_low}/${aql_high}"
+		echo "guard=$guard_st"
+		echo "updated=$(date '+%Y-%m-%d %H:%M:%S')"
+		if [ "$role" = "main" ]; then
+			echo "dl_kbps=$dl_kbps"
+			echo "ul_kbps=$ul_kbps"
+			echo "wifi_cap_en=$wifi_cap_en"
+			echo "wifi_5g_kbps=$wifi_5g_kbps"
+			echo "wifi_2g_kbps=$wifi_2g_kbps"
+			echo "qdma0_rate=$(awk -F: '/rate_kbps/{gsub(/ /,"",$2); print $2}' /sys/kernel/debug/econet_eth/qdma0/qos 2>/dev/null)"
+			echo "qdma1_rate=$(awk -F: '/rate_kbps/{gsub(/ /,"",$2); print $2}' /sys/kernel/debug/econet_eth/qdma1/qos 2>/dev/null)"
+			echo "eth1_qdisc=$(tc qdisc show dev "$cake_dev" 2>/dev/null | head -n 1)"
+		fi
+	} > "$STATE_FILE"
+}
+
+start_service() {
+	apply_qos boot
+}
+
+reload_service() {
+	apply_qos reload_now
+}

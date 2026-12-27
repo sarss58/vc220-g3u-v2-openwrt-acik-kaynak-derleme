@@ -1,0 +1,161 @@
+diff -Naur a/econet_eth.h b/econet_eth.h
+--- a/econet_eth.h	2026-12-14 18:01:08.864583732 +0300
++++ b/econet_eth.h	2026-12-14 18:01:08.876583729 +0300
+@@ -224,6 +224,8 @@
+ 			   struct tc_tbf_qopt_offload *qopt);
+ int en75_qdma_setup_tc_ets(struct en75_qdma *qdma, u8 ch,
+ 			   struct tc_ets_qopt_offload *qopt);
++int en75_qdma_set_aqm(struct en75_qdma *qdma, bool enable);
++bool en75_qdma_get_aqm(struct en75_qdma *qdma);
+ const char *en75_qdma_qos_mode_str(u8 mode);
+ 
+ 
+diff -Naur a/econet_eth_debug.c b/econet_eth_debug.c
+--- a/econet_eth_debug.c	2026-12-14 18:01:08.864583732 +0300
++++ b/econet_eth_debug.c	2026-12-14 18:01:08.876583729 +0300
+@@ -556,6 +556,10 @@
+ 	seq_printf(m, "ch_qmode0      : 0x%08x\n", en75_rreg(&regs->ch_qmode[0]));
+ 	seq_printf(m, "hwf_desc_free  : %u\n", en75_rreg(&regs->debug.hwf_desc_free));
+ 	seq_printf(m, "hwf_buf_used   : %u\n", en75_rreg(&regs->debug.hwd_buf_used));
++	seq_printf(m, "aqm_active     : %u\n", en75_qdma_get_aqm(qdma));
++	seq_printf(m, "tx_congest_cfg : 0x%08x\n", en75_word(en75_rreg(&regs->tx_congest_cfg)));
++	seq_printf(m, "tx_congest_thr : 0x%08x\n", en75_word(en75_rreg(&regs->tx_congest_thr)));
++	seq_printf(m, "tx_per_q_dthr  : 0x%08x\n", en75_rreg(&regs->tx_per_q_dthr));
+ 	return 0;
+ }
+ 
+@@ -626,6 +630,17 @@
+ 				weights[i] = wv;
+ 		}
+ 		err = en75_qdma_set_ch_qos(qdma, 0, (u8)m_id, weights);
++	} else if (!strcmp(cmd, "aqm")) {
++		char *arg = strsep(&p, " \t");
++
++		if (!arg)
++			return -EINVAL;
++		if (!strcmp(arg, "on") || !strcmp(arg, "1"))
++			err = en75_qdma_set_aqm(qdma, true);
++		else if (!strcmp(arg, "off") || !strcmp(arg, "0"))
++			err = en75_qdma_set_aqm(qdma, false);
++		else
++			return -EINVAL;
+ 	} else {
+ 		return -EINVAL;
+ 	}
+diff -Naur a/econet_qdma.c b/econet_qdma.c
+--- a/econet_qdma.c	2026-12-14 18:01:08.864583732 +0300
++++ b/econet_qdma.c	2026-12-14 18:01:08.876583729 +0300
+@@ -128,6 +128,8 @@
+ 	u8				qos_weights[EN75_NUM_QUEUES];
+ 	u32				ch0_rate_kbps;
+ 	u8				ch0_burst_scale;
++	bool				aqm_enable;
++	bool				aqm_active;
+ };
+ 
+ static void en75_fill_rx_queue(struct en75_q_rx *q, u32 end_i)
+@@ -1040,6 +1042,74 @@
+ 				 10, 5000, false, &qdma->regs->tx_limit_param);
+ }
+ 
++static void en75_qdma_apply_aqm_locked(struct en75_qdma *qdma, bool enable)
++{
++	struct qregs_tx_congest_cfg cngst_cfg = { 0 };
++
++	if (enable) {
++		set_qregs_tx_congest_cfg_tail_drop_en(&cngst_cfg, true);
++		set_qregs_tx_congest_cfg_dyncong_en(&cngst_cfg, true);
++		set_qregs_tx_congest_cfg_dyncong_margin(&cngst_cfg,
++			QREGS_TX_CONGEST_CFG_DYNCONG_MARGIN_100_PCT);
++		set_qregs_tx_congest_cfg_dyncong_upd_txrx(&cngst_cfg, true);
++		set_qregs_tx_congest_cfg_dyncong_upd_tick(&cngst_cfg, true);
++		cngst_cfg.dyncong_tick = 100U;
++
++		if (qdma->id == 0) {
++			/* QDMA0 (indirme ~70M): sifir RTO yumusak %100 margin donanim AQM */
++			en75_wreg(((struct qregs_tx_congest_thr) {
++					.max = 0x0400U,
++					.min = 0x0200U,
++				}), &qdma->regs->tx_congest_thr);
++			en75_wreg(0x00800040U, &qdma->regs->tx_per_ch_dthr);
++			en75_wreg(0x00400020U, &qdma->regs->tx_per_q_dthr);
++		} else {
++			/* QDMA1 (yukleme): opsiyonel yumusak AQM (varsayilan off - pppoe-wan CAKE kullanir) */
++			en75_wreg(((struct qregs_tx_congest_thr) {
++					.max = 0x0240U,
++					.min = 0x0120U,
++				}), &qdma->regs->tx_congest_thr);
++			en75_wreg(0x00480024U, &qdma->regs->tx_per_ch_dthr);
++			en75_wreg(0x00240012U, &qdma->regs->tx_per_q_dthr);
++		}
++		en75_wreg(cngst_cfg, &qdma->regs->tx_congest_cfg);
++		qdma->aqm_active = true;
++	} else {
++		en75_wreg(cngst_cfg, &qdma->regs->tx_congest_cfg);
++		en75_wreg(((struct qregs_tx_congest_thr) {
++				.max = 0x1e00U,
++				.min = 0x1300U,
++			}), &qdma->regs->tx_congest_thr);
++		en75_wreg(0xffff00ffU, &qdma->regs->tx_per_ch_dthr);
++		en75_wreg(0xffff00ffU, &qdma->regs->tx_per_q_dthr);
++		qdma->aqm_active = false;
++	}
++}
++
++int en75_qdma_set_aqm(struct en75_qdma *qdma, bool enable)
++{
++	if (!qdma)
++		return -EINVAL;
++
++	guard(mutex)(&qdma->lock);
++	qdma->aqm_enable = enable;
++	if (qdma->ch0_rate_kbps > 0)
++		en75_qdma_apply_aqm_locked(qdma, enable);
++	else
++		en75_qdma_apply_aqm_locked(qdma, false);
++
++	return 0;
++}
++
++bool en75_qdma_get_aqm(struct en75_qdma *qdma)
++{
++	if (!qdma)
++		return false;
++
++	guard(mutex)(&qdma->lock);
++	return qdma->aqm_active;
++}
++
+ int en75_qdma_set_tx_ratelimit(struct en75_qdma *qdma, u8 ch,
+ 			       u32 rate_kbps, u8 bucket_scale)
+ {
+@@ -1063,8 +1133,10 @@
+ 			cfg &= ~QREGS_TX_LIMIT_CFG_EN;
+ 			en75_wreg(cfg, &qdma->regs->tx_limit_cfg);
+ 		}
+-		if (ch == 0)
++		if (ch == 0) {
+ 			qdma->ch0_rate_kbps = 0;
++			en75_qdma_apply_aqm_locked(qdma, false);
++		}
+ 		return 0;
+ 	}
+ 
+@@ -1100,6 +1172,7 @@
+ 	if (ch == 0) {
+ 		qdma->ch0_rate_kbps = rate_kbps;
+ 		qdma->ch0_burst_scale = bucket_scale;
++		en75_qdma_apply_aqm_locked(qdma, qdma->aqm_enable);
+ 	}
+ 
+ 	return 0;
+@@ -1290,6 +1363,8 @@
+ 	en75_qdma_set_ch_qos_locked(qdma, 0, EN75_QOS_SPWRR4, en75_default_wrr_weights);
+ 	qdma->ch0_rate_kbps = 0;
+ 	qdma->ch0_burst_scale = 1;
++	qdma->aqm_enable = (qdma->id == 0);
++	qdma->aqm_active = false;
+ 
+ 	return 0;
+ }
+

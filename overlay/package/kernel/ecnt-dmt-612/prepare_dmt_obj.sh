@@ -29,6 +29,8 @@ TMP2_O="${OUT_O}.stripped.o"
     --remove-section=.pdr \
     --remove-section=.rel.pdr \
     --redefine-syms="${SCRIPT_DIR}/redefine_syms.txt" \
+    --add-symbol ecnt_dmt_ghs_ctx_ptr=.bss:0x11994,global,object \
+    --add-symbol ecnt_dmt_vdsl2_ctx_ptr=.bss:0x2de54,global,object \
     "$SRC_KO" "$TMP_O"
 
 # 2. PF_NOFREEZE task_struct->flags offset yamasi (0x0c -> 0x10) ve

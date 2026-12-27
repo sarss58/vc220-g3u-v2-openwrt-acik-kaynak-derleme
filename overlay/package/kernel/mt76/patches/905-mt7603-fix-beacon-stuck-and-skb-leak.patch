@@ -1,0 +1,118 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: mt7603: fix beacon skb leak and stuck beacon recovery
+
+1. Free the beacon skb with dev_kfree_skb_any() when MT_DMA_FQCR0_BUSY
+   polling times out in mt7603_update_beacon_iter() instead of leaking it
+   on the goto out path. Clear skb after handing ownership to
+   mt76_tx_queue_skb().
+2. Avoid rewinding dev->beacon_check on repeated FQCR0 timeouts and allow
+   mt7603_mac_stuck_beacon_recovery() to run once right after a timeout
+   (beacon_check == MT7603_WATCHDOG_TIMEOUT + 1) instead of being skipped
+   by beacon_check % 5 != 4.
+3. Run MT_SCH_4_RESET in mt7603_dma_sched_reset() on MT7603/MT7592 as well
+   (already done unconditionally in beacon.c and mcu.c), and escalate to
+   mt7603_pse_reset() after 3 consecutive RESET_CAUSE_BEACON_STUCK resets.
+
+--- a/mt7603/beacon.c
++++ b/mt7603/beacon.c
+@@ -12,7 +12,8 @@ struct beacon_bc_data {
+ static void
+ mt7603_mac_stuck_beacon_recovery(struct mt7603_dev *dev)
+ {
+-	if (dev->beacon_check % 5 != 4)
++	if (dev->beacon_check % 5 != 4 &&
++	    dev->beacon_check != MT7603_WATCHDOG_TIMEOUT + 1)
+ 		return;
+ 
+ 	mt76_clear(dev, MT_WPDMA_GLO_CFG, MT_WPDMA_GLO_CFG_TX_DMA_EN);
+@@ -55,22 +56,27 @@ mt7603_update_beacon_iter(void *priv, u8 *mac, struct ieee80211_vif *vif)
+ 	mt76_wr(dev, MT_DMA_FQCR0, val |
+ 		FIELD_PREP(MT_DMA_FQCR0_TARGET_QID, MT_TX_HW_QUEUE_BCN));
+ 	if (!mt76_poll(dev, MT_DMA_FQCR0, MT_DMA_FQCR0_BUSY, 0, 5000)) {
+-		dev->beacon_check = MT7603_WATCHDOG_TIMEOUT;
++		if (dev->beacon_check < MT7603_WATCHDOG_TIMEOUT)
++			dev->beacon_check = MT7603_WATCHDOG_TIMEOUT;
+ 		goto out;
+ 	}
+ 
+ 	mt76_wr(dev, MT_DMA_FQCR0, val |
+ 		FIELD_PREP(MT_DMA_FQCR0_TARGET_QID, MT_TX_HW_QUEUE_BMC));
+ 	if (!mt76_poll(dev, MT_DMA_FQCR0, MT_DMA_FQCR0_BUSY, 0, 5000)) {
+-		dev->beacon_check = MT7603_WATCHDOG_TIMEOUT;
++		if (dev->beacon_check < MT7603_WATCHDOG_TIMEOUT)
++			dev->beacon_check = MT7603_WATCHDOG_TIMEOUT;
+ 		goto out;
+ 	}
+ 
+ 	mt76_tx_queue_skb(dev, dev->mphy.q_tx[MT_TXQ_BEACON],
+ 			  MT_TXQ_BEACON, skb, &mvif->sta.wcid, NULL);
++	skb = NULL;
+ 
+ out:
+ 	spin_unlock_bh(&dev->ps_lock);
++	if (skb)
++		dev_kfree_skb_any(skb);
+ }
+ 
+ static void
+--- a/mt7603/mt7603.h
++++ b/mt7603/mt7603.h
+@@ -141,6 +141,7 @@ struct mt7603_dev {
+ 	u8 sensitivity_limit;
+ 
+ 	u8 beacon_check;
++	u8 beacon_stuck_cnt;
+ 	u8 tx_hang_check;
+ 	u8 tx_dma_check;
+ 	u8 rx_dma_check;
+--- a/mt7603/mac.c
++++ b/mt7603/mac.c
+@@ -1402,9 +1402,6 @@ void mt7603_pse_client_reset(struct mt7603_dev *dev)
+ 
+ static void mt7603_dma_sched_reset(struct mt7603_dev *dev)
+ {
+-	if (!is_mt7628(dev))
+-		return;
+-
+ 	mt76_set(dev, MT_SCH_4, MT_SCH_4_RESET);
+ 	mt76_clear(dev, MT_SCH_4, MT_SCH_4_RESET);
+ }
+@@ -1455,8 +1452,13 @@ static void mt7603_mac_watchdog_reset(struct mt7603_dev *dev)
+ 	}
+ 
+ 	if (dev->reset_cause[RESET_CAUSE_RESET_FAILED] ||
+-	    dev->cur_reset_cause == RESET_CAUSE_RX_PSE_BUSY)
++	    dev->cur_reset_cause == RESET_CAUSE_RX_PSE_BUSY ||
++	    (dev->cur_reset_cause == RESET_CAUSE_BEACON_STUCK &&
++	     dev->beacon_stuck_cnt >= 3)) {
+ 		mt7603_pse_reset(dev);
++		if (dev->cur_reset_cause == RESET_CAUSE_BEACON_STUCK)
++			dev->beacon_stuck_cnt = 0;
++	}
+ 
+ 	if (!dev->reset_cause[RESET_CAUSE_RESET_FAILED]) {
+ 		mt7603_mac_dma_start(dev);
+@@ -1860,6 +1862,14 @@ void mt7603_mac_work(struct work_struct *work)
+ 				  RESET_CAUSE_MCU_HANG,
+ 				  NULL) ||
+ 	    dev->reset_cause[RESET_CAUSE_RESET_FAILED]) {
++		if (!dev->reset_cause[RESET_CAUSE_RESET_FAILED] &&
++		    dev->cur_reset_cause == RESET_CAUSE_BEACON_STUCK) {
++			if (dev->beacon_stuck_cnt < 255)
++				dev->beacon_stuck_cnt++;
++		} else {
++			dev->beacon_stuck_cnt = 0;
++		}
++
+ 		dev->beacon_check = 0;
+ 		dev->tx_dma_check = 0;
+ 		dev->tx_hang_check = 0;
+@@ -1870,6 +1880,8 @@ void mt7603_mac_work(struct work_struct *work)
+ 		memset(dev->tx_dma_idx, 0xff, sizeof(dev->tx_dma_idx));
+ 		reset = true;
+ 		dev->mphy.mac_work_count = 0;
++	} else if (!dev->beacon_check) {
++		dev->beacon_stuck_cnt = 0;
+ 	}
+ 
+ 	if (dev->mphy.mac_work_count >= 10)
