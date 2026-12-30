@@ -5,6 +5,9 @@ Bu depo, **TP-Link VC220-G3u v2** (EcoNet EN751221) için sıfırdan temiz **Ope
 > [!NOTE]
 > Hazır derlenmiş imajı bilgisayarınıza doğrudan kurmak için son kullanıcı kurulum deposunu kullanabilirsiniz:
 > **https://github.com/sarss58/vc220-g3u-v2-openwrt-kolay-kurulum**
+>
+> %100 açık kaynak (sıfır kapalı ikili) VDSL2/PTM sürücü geliştirme ve resmi OpenWrt hazırlık deposu için:
+> **https://github.com/sarss58/econet-en751221-open-drivers**
 
 ---
 
@@ -73,4 +76,4 @@ make -j$(nproc)
 
 ## Özel DSL PHY İkilisi Hakkında Not (`tc3162_dmt.ko`)
 
-EcoNet EN751221 xDSL donanımının kapalı kaynak DMT PHY bileşeni (`overlay/package/kernel/ecnt-dmt-612/files/tc3162_dmt.ko`), TP-Link VC220-G3u v2 stok yazılımından çıkarılan salt okunur çekirdek modülüdür ve yalnızca donanım uyumluluk katmanı (`ecnt_dmt_wrapper.c` + `prepare_dmt_obj.sh`) aracılığıyla Linux 6.18 ile yeniden bağlanır. Kendi stok modeminizin `/lib/modules/tc3162_dmt.ko` dosyasıyla doğrudan değiştirebilirsiniz; açık kaynak kalan tüm sarmalayıcı kodlar, PTM sürücüsü, DSA/PPE yamaları ve DTS tanımları özgürce incelenip geliştirilebilir.
+EcoNet EN751221 xDSL donanımının kapalı kaynak DMT PHY bileşeni (`overlay/package/kernel/ecnt-dmt-612/files/tc3162_dmt.ko`), TP-Link VC220-G3u v2 stok yazılımından çıkarılan salt okunur çekirdek modülüdür ve yalnızca donanım uyumluluk katmanı (`ecnt_dmt_wrapper.c` + `prepare_dmt_obj.sh`) aracılığıyla Linux 6.18 ile yeniden bağlanır. Kendi stok modeminizin `/lib/modules/tc3162_dmt.ko` dosyasıyla doğrudan değiştirebilirsiniz; açık kaynak kalan tüm sarmalayıcı kodlar, PTM sürücüsü, DSA/PPE yamaları ve DTS tanımları özgürce incelenip geliştirilebilir. Kapalı `tc3162_dmt.ko` bileşeninin yerini alacak %100 GPL-2.0 açık kaynak sürücü çalışmaları ve resmi OpenWrt yol haritası ayrı ortak geliştirme deposunda sürdürülmektedir: https://github.com/sarss58/econet-en751221-open-drivers
