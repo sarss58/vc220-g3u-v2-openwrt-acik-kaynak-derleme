@@ -1,0 +1,197 @@
+From: Antigravity D1-B <noreply@local>
+Subject: econet-eth: P1b QDMA & PPE bugfixes (refs 102, 105p1, 167, 169)
+
+Apply six targeted bugfixes and improvements on top of patches 01-08:
+1. qdma_regs.h: Fix QREGS_RXRING_SIZE/LOW ring0/ring1 masks to GENMASK(11,0)/GENMASK(27,16) (ref 167).
+2. econet_ppe.h: Fix EN75_PPE_CRSN_HIT_BIND_FORCE_CPU from 0x18 (multicast) to 0x16.
+3. econet_ppe.c: Reject stacked VLANs (vlan_num > 1) on DSA egress with -EOPNOTSUPP (ref 169 fix 1).
+4. econet_ppe.c: Verify FOE slot ownership (BIND + tuple match) in clear_hw and flow_stats (ref 169 fix 4).
+5. econet_ppe.c: Switch flow_stats aging to last_ts change tracking to avoid 15-bit BIND_TS wrap (ref 169 fix 5).
+6. econet_qdma.c: Clear tx_int_delay (ref 102), re-check doneq state after unmask (ref 105 part 1),
+   set EN75_RX_HEADROOM=128 preserving +2 rx_2b_offset and dma_sync len+2, and pool_size=max(256, ndesc) (ref 167).
+
+--- a/econet_ppe.c
++++ b/econet_ppe.c
+@@ -61,6 +61,7 @@
+ 	u16 sw_bucket;
+ 	u16 hw_hash; /* 0xffff = henuz donanima baglanmadi */
+ 	unsigned long lastused;
++	u16 last_ts; /* son gozlenen FOE BIND_TS degeri */
+ };
+ 
+ static const struct rhashtable_params en75_flow_ht_params = {
+@@ -198,10 +199,36 @@
+ 
+ 	en75_ppe_cache_clear_all(ppe);
+ 	entry->hw_hash = hw_hash;
++	entry->last_ts = ts;
+ 	entry->lastused = jiffies;
+ 	ppe->stats.bind_ok++;
+ }
+ 
++static bool en75_ppe_slot_owned_locked(struct en75_ppe *ppe, u16 hw_hash,
++				       const struct en75_foe_entry *sw,
++				       u32 *out_ib1)
++{
++	struct en75_foe_entry *hwe;
++	struct en75_foe_entry snap;
++
++	if (hw_hash >= EN75_PPE_ENTRIES)
++		return false;
++
++	hwe = &ppe->foe_table[hw_hash];
++	snap.ib1 = READ_ONCE(hwe->ib1);
++	if (FIELD_GET(EN75_FOE_IB1_STATE, snap.ib1) != EN75_FOE_STATE_BIND)
++		return false;
++
++	/* Tuple alanlarini kapsayan baslik kismini kopyala */
++	memcpy(&snap.raw, &hwe->raw, 40);
++	if (!en75_foe_tuple_match(sw, &snap))
++		return false;
++
++	if (out_ib1)
++		*out_ib1 = snap.ib1;
++	return true;
++}
++
+ static void en75_ppe_clear_hw_locked(struct en75_ppe *ppe,
+ 				     struct en75_flow_entry *entry)
+ {
+@@ -211,8 +238,13 @@
+ 	if (entry->hw_hash >= EN75_PPE_ENTRIES)
+ 		return;
+ 
++	/* Slot yaslanip baska bir akisa tahsis edildiyse dokunma */
++	if (!en75_ppe_slot_owned_locked(ppe, entry->hw_hash, &entry->data, &ib1)) {
++		entry->hw_hash = 0xffff;
++		return;
++	}
++
+ 	hwe = &ppe->foe_table[entry->hw_hash];
+-	ib1 = READ_ONCE(hwe->ib1);
+ 	ib1 &= ~EN75_FOE_IB1_STATE;
+ 	ib1 |= FIELD_PREP(EN75_FOE_IB1_STATE, EN75_FOE_STATE_INVALID);
+ 	WRITE_ONCE(hwe->ib1, ib1);
+@@ -581,6 +613,9 @@
+ 	}
+ #endif
+ 
++	if (ctx.dsa_port >= 0 && ctx.vlan_num > 1)
++		return -EOPNOTSUPP;
++
+ 	if (odev == ppe->ports[0]) {
+ 		dp = ppe_lan_dp;
+ 	} else if (odev == ppe->ports[1]) {
+@@ -679,21 +714,22 @@
+ 		return -ENOENT;
+ 
+ 	spin_lock_bh(&ppe->lock);
+-	lastused = entry->lastused;
+ 	if (entry->hw_hash < EN75_PPE_ENTRIES) {
+-		u32 ib1 = READ_ONCE(ppe->foe_table[entry->hw_hash].ib1);
++		u32 ib1;
+ 
+-		if (FIELD_GET(EN75_FOE_IB1_STATE, ib1) == EN75_FOE_STATE_BIND) {
+-			u16 now = en75_ppe_get_timestamp(ppe);
++		if (en75_ppe_slot_owned_locked(ppe, entry->hw_hash,
++					       &entry->data, &ib1)) {
+ 			u16 ts = FIELD_GET(EN75_FOE_IB1_BIND_TS, ib1);
+-			u16 delta = (now - ts) & 0x7fffU;
+ 
+-			lastused = jiffies - delta * HZ;
+-			entry->lastused = lastused;
++			if (ts != entry->last_ts) {
++				entry->last_ts = ts;
++				entry->lastused = jiffies;
++			}
+ 		} else {
+ 			entry->hw_hash = 0xffff;
+ 		}
+ 	}
++	lastused = entry->lastused;
+ 	spin_unlock_bh(&ppe->lock);
+ 
+ 	f->stats.lastused = lastused;
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -116,7 +116,7 @@
+ #define EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH	0x0f
+ #define EN75_PPE_CRSN_HIT_BIND_KA_NEW_HDR	0x13
+ #define EN75_PPE_CRSN_HIT_BIND_KA_ORIG		0x14
+-#define EN75_PPE_CRSN_HIT_BIND_FORCE_CPU	0x18
++#define EN75_PPE_CRSN_HIT_BIND_FORCE_CPU	0x16
+ 
+ /* FOE info_blk1 (ib1) bit alanları - EN751221 PpeSetEntryBind ile doğrulanmıştır */
+ #define EN75_FOE_IB1_UNBIND_TS		GENMASK(7, 0)
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -12,7 +12,7 @@
+ #include <linux/iopoll.h>
+ #include <net/pkt_cls.h>
+ 
+-#define EN75_RX_HEADROOM	32
++#define EN75_RX_HEADROOM	128
+ 
+ #include "asm-generic/int-ll64.h"
+ #include "linux/bitmap.h"
+@@ -590,6 +590,9 @@
+ 		union irq_bit b = en751221_irq_bit(purpose);
+ 
+ 		en75_qdma_set_irqmask(qdma, b, true);
++		state = en75_rreg(&done_q->regs->state);
++		if (get_qregs_doneq_state_length(&state) > 0)
++			napi_schedule(napi);
+ 		for (int k = 0; k < ARRAY_SIZE(qdma->q_tx); k++) {
+ 			if (atomic_read(&qdma->q_tx[k].inflight) > 0) {
+ 				en75_tx_done_kick_arm(done_q);
+@@ -669,7 +672,7 @@
+ {
+ 	const struct page_pool_params pp_params = {
+ 		.order = 0,
+-		.pool_size = 256,
++		.pool_size = max(256, ndesc),
+ 		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
+ 		.dma_dir = DMA_FROM_DEVICE,
+ 		.max_len = PAGE_SIZE,
+@@ -1333,6 +1336,7 @@
+ 	set_qregs_qcfg_burst_size(&qcfg, QREGS_QCFG_BURST_SIZE_128_BYTES);
+ 	en75_wreg(qcfg, &qdma->regs->qdma_cfg);
+ 
++	en75_wreg(0U, &qdma->regs->tx_int_delay);
+ 	en75_wreg(0U, &qdma->regs->rx_int_delay);
+ 	en75_wreg(0U, &qdma->regs->tx_meter_cfg);
+ 
+--- a/qdma_regs.h
++++ b/qdma_regs.h
+@@ -1033,11 +1033,11 @@
+ /**
+  * Bitfield accessors for: qregs_rxring_size
+  * Register layout (32-bit word):
+- * - Bits 31-16: RING0_SIZE (size of RX ring 0, max 4095)
+- * - Bits 15-0: RING1_SIZE (size of RX ring 1, max 4095)
++ * - Bits 11-0: RING0_SIZE (size of RX ring 0, max 4095)
++ * - Bits 27-16: RING1_SIZE (size of RX ring 1, max 4095)
+  */
+-#define QREGS_RXRING_SIZE_RING0_MASK			GENMASK(31, 16)
+-#define QREGS_RXRING_SIZE_RING1_MASK			GENMASK(15, 0)
++#define QREGS_RXRING_SIZE_RING0_MASK			GENMASK(11, 0)
++#define QREGS_RXRING_SIZE_RING1_MASK			GENMASK(27, 16)
+ 
+ static inline u16 get_qregs_rxring_size_ring0(struct qregs_rxring_size *x) {
+ 	return FIELD_GET(QREGS_RXRING_SIZE_RING0_MASK, x->word);
+@@ -1055,11 +1055,11 @@
+ /**
+  * Bitfield accessors for: qregs_rxring_low
+  * Register layout (32-bit word):
+- * - Bits 31-16: RING0_LOW (interrupt threshold for ring 0, max 4095)
+- * - Bits 15-0: RING1_LOW (interrupt threshold for ring 1, max 4095)
++ * - Bits 11-0: RING0_LOW (interrupt threshold for ring 0, max 4095)
++ * - Bits 27-16: RING1_LOW (interrupt threshold for ring 1, max 4095)
+  */
+-#define QREGS_RXRING_LOW_RING0_MASK			GENMASK(31, 16)
+-#define QREGS_RXRING_LOW_RING1_MASK			GENMASK(15, 0)
++#define QREGS_RXRING_LOW_RING0_MASK			GENMASK(11, 0)
++#define QREGS_RXRING_LOW_RING1_MASK			GENMASK(27, 16)
+ 
+ static inline u16 get_qregs_rxring_low_ring0(struct qregs_rxring_low *x) {
+ 	return FIELD_GET(QREGS_RXRING_LOW_RING0_MASK, x->word);

@@ -1,0 +1,15 @@
+#!/bin/sh
+. /lib/functions.sh
+
+case "$(board_name)" in
+tplink,vc220-g3u-v2)
+	if [ "$(uci -q get network.wan.proto)" = "pppoe" ]; then
+		wan_ipv6="$(uci -q get network.wan.ipv6)"
+		if [ -z "$wan_ipv6" ] || [ "$wan_ipv6" = "1" ]; then
+			uci -q set network.wan.ipv6='0'
+			uci -q commit network
+		fi
+	fi
+	;;
+esac
+exit 0

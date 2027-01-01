@@ -217,7 +217,7 @@ return view.extend({
 			var devDisabled = (uci.get('wireless', radio, 'disabled') === '1');
 			var curCountry = uci.get('wireless', radio, 'country') || 'TR';
 			var curChannel = uci.get('wireless', radio, 'channel') || 'auto';
-			var curHt = uci.get('wireless', radio, 'htmode') || (is5g ? 'VHT80' : 'HT40');
+			var curHt = uci.get('wireless', radio, 'htmode') || (is5g ? 'VHT80' : 'HT20');
 
 			var staBanner = null;
 			var hasActiveAp = !!(found.apUci && found.apUci.disabled !== '1');
@@ -323,8 +323,8 @@ return view.extend({
 					[ 'VHT20', '20 MHz — Uzun Menzil' ]
 				]
 				: [
-					[ 'HT40', '40 MHz — Yüksek Hız (Önerilen)' ],
-					[ 'HT20', '20 MHz — Kalabalık Ortam' ]
+					[ 'HT20', 'HT20 — 20 MHz (Önerilen / Kararlı)' ],
+					[ 'HT40', 'HT40 — 40 MHz (Yüksek Hız — Uyarı: MT7603E Beacon stuck / kopma riski)' ]
 				];
 			var htSelect = self.makeSelect(htOpts, curHt);
 			var chSelect = self.makeSelect(self.channelOptions(is5g, curChannel), curChannel);
@@ -387,7 +387,7 @@ return view.extend({
 					htSelect,
 					is5g
 						? '80 MHz en yüksek hızı verir.'
-						: 'Wi-Fi indirme hızı düşükse 40 MHz seçin. Çevrede aşırı ağ yoğunluğu/kopma olursa 20 MHz deneyin.'
+						: 'MT7603E (2.4 GHz) için kararlılık adına HT20 önerilir. HT40 yoğun ortamda Beacon stuck / MCU kilitlenmesine ve kopmalara yol açabilir.'
 				),
 				noscanRow,
 				self.buildFieldRow(
@@ -430,11 +430,40 @@ return view.extend({
 					ed.ssidInput.focus();
 					return;
 				}
-				if (enc !== 'none' && key.length < 8) {
-					errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi şifresi en az 8 karakter olmalıdır.';
+				var ssidBytes = (typeof TextEncoder !== 'undefined')
+					? new TextEncoder().encode(ssid).length
+					: unescape(encodeURIComponent(ssid)).length;
+				if (ssidBytes > 32) {
+					errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi adı en fazla 32 bayt olabilir (Türkçe karakterler 2 bayt yer kaplar; şu an ' + ssidBytes + ' bayt).';
 					errBox.style.display = 'block';
-					ed.keyInput.focus();
+					ed.ssidInput.focus();
 					return;
+				}
+				if (enc !== 'none') {
+					if (key.length < 8) {
+						errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi şifresi en az 8 karakter olmalıdır.';
+						errBox.style.display = 'block';
+						ed.keyInput.focus();
+						return;
+					}
+					if (key.length > 63 && !/^[0-9a-fA-F]{64}$/.test(key)) {
+						errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi şifresi en fazla 63 karakter (veya tam 64 hex karakter) olabilir.';
+						errBox.style.display = 'block';
+						ed.keyInput.focus();
+						return;
+					}
+				}
+				if (!ed.apSecName && ed.enableChk.checked) {
+					var newSec = uci.add('wireless', 'wifi-iface');
+					if (!newSec) {
+						errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' için Wi-Fi arayüz bölümü bulunamadı ve otomatik oluşturulamadı. Lütfen "Gelişmiş Kablosuz" sayfasından ekleyin.';
+						errBox.style.display = 'block';
+						return;
+					}
+					uci.set('wireless', newSec, 'device', ed.radio);
+					uci.set('wireless', newSec, 'network', 'lan');
+					uci.set('wireless', newSec, 'mode', 'ap');
+					ed.apSecName = newSec;
 				}
 			}
 

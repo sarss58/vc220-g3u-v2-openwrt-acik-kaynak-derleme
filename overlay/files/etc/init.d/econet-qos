@@ -99,8 +99,10 @@ write_mangle_rules() {
 		echo "meta l4proto ipv6-icmp ip6 dscp set cs6 ct mark set ct mark | 0x1"
 		echo "udp dport { 53, 123, 3478-3497, 5060, 5061, 50000-50100 } ip dscp set ef ct mark set ct mark | 0x1"
 		echo "udp dport { 53, 123, 3478-3497, 5060, 5061, 50000-50100 } ip6 dscp set ef ct mark set ct mark | 0x1"
-		echo "udp dport { 3074, 3659, 5000-5500, 6150, 7000-9000, 14000-14024, 27000-27200, 30000-35000 } ip dscp set cs4 ct mark set ct mark | 0x1"
-		echo "udp dport { 3074, 3659, 5000-5500, 6150, 7000-9000, 14000-14024, 27000-27200, 30000-35000 } ip6 dscp set cs4 ct mark set ct mark | 0x1"
+		echo "iifname \"br-lan\" udp dport { 3074, 3659, 5000-5500, 6150, 7000-9000, 14000-14024, 27000-27200, 30000-35000 } udp sport != { 80, 443 } ip dscp cs0 ip dscp set cs4 ct mark set ct mark | 0x1"
+		echo "iifname \"br-lan\" udp dport { 3074, 3659, 5000-5500, 6150, 7000-9000, 14000-14024, 27000-27200, 30000-35000 } udp sport != { 80, 443 } ip6 dscp cs0 ip6 dscp set cs4 ct mark set ct mark | 0x1"
+		echo "iifname != \"br-lan\" udp sport { 3074, 3659, 5000-5500, 6150, 7000-9000, 14000-14024, 27000-27200, 30000-35000 } udp dport != { 80, 443 } ip dscp cs0 ip dscp set cs4 ct mark set ct mark | 0x1"
+		echo "iifname != \"br-lan\" udp sport { 3074, 3659, 5000-5500, 6150, 7000-9000, 14000-14024, 27000-27200, 30000-35000 } udp dport != { 80, 443 } ip6 dscp cs0 ip6 dscp set cs4 ct mark set ct mark | 0x1"
 		echo "tcp dport 22 ip dscp set cs3 ct mark set ct mark | 0x1"
 		echo "tcp dport 22 ip6 dscp set cs3 ct mark set ct mark | 0x1"
 		# Yalnizca LAN kaynakli web-disi gercek zamanli paketleri muaf tut (CDN AF21/CS2/CS3 indirmelerini PPE'den banlama!)
@@ -138,14 +140,14 @@ apply_wifi_shaper() {
 		tc qdisc replace dev "$dev" root handle 1: tbf rate "${kbps}kbit" burst 16kb latency 20ms 2>/dev/null || true
 		tc qdisc replace dev "$dev" parent 1:1 fq_codel limit 1024 flows 1024 target 5ms interval 100ms ecn 2>/dev/null || true
 	else
-		tc qdisc replace dev "$dev" root fq_codel 2>/dev/null || tc qdisc del dev "$dev" root 2>/dev/null || true
+		tc qdisc replace dev "$dev" root noqueue 2>/dev/null || tc qdisc del dev "$dev" root 2>/dev/null || true
 	fi
 }
 
 apply_qos() {
 	local enabled role dl_kbps ul_kbps vip_mac vip_ip vip_name aql_low aql_high bql0_min bql0_max
 	local wifi_cap_en wifi_5g_kbps wifi_2g_kbps q1_rate
-	local guard_st cake_dev="eth1"
+	local guard_st cake_dev="eth1" wan_l2_dev wan_if_expr
 
 	config_load econet_qos
 	config_get enabled global enabled 1
@@ -168,14 +170,18 @@ apply_qos() {
 	[ -n "$ul_kbps" ] || ul_kbps=16500
 	q1_rate=$((ul_kbps + 1500))
 
-	if [ "$role" = "main" ] && [ "$enabled" = "1" ]; then
+	if [ "$enabled" = "1" ]; then
 		aql_low=2500
 		aql_high=8500
-		bql0_min=32768
-		bql0_max=131072
 	else
 		aql_low=5000
 		aql_high=12000
+	fi
+
+	if [ "$role" = "main" ] && [ "$enabled" = "1" ]; then
+		bql0_min=32768
+		bql0_max=131072
+	else
 		bql0_min=16384
 		bql0_max=262144
 	fi
@@ -212,7 +218,7 @@ apply_qos() {
 				echo "rate $q1_rate 1" > /sys/kernel/debug/econet_eth/qdma1/qos
 			fi
 
-			tc qdisc replace dev eth0 root fq_codel target 30ms interval 150ms ecn 2>/dev/null || true
+			tc qdisc replace dev eth0 root fq_codel target 5ms interval 100ms ecn 2>/dev/null || true
 
 			if [ -w /sys/class/net/eth1/queues/tx-0/byte_queue_limits/limit_min ]; then
 				echo 16384 > /sys/class/net/eth1/queues/tx-0/byte_queue_limits/limit_min
@@ -222,11 +228,11 @@ apply_qos() {
 			if ip link show pppoe-wan >/dev/null 2>&1; then
 				cake_dev="pppoe-wan"
 				tc qdisc replace dev eth1 root pfifo limit 512 2>/dev/null || tc qdisc del dev eth1 root 2>/dev/null || true
-				tc qdisc replace dev pppoe-wan root cake bandwidth "${ul_kbps}kbit" diffserv3 triple-isolate nonat nowash ack-filter split-gso rtt 100ms noatm overhead 34 mpu 64 2>/dev/null || \
+				tc qdisc replace dev pppoe-wan root cake bandwidth "${ul_kbps}kbit" diffserv4 triple-isolate nat nowash ack-filter split-gso rtt 60ms noatm overhead 34 mpu 64 2>/dev/null || \
 					tc qdisc replace dev pppoe-wan root fq_pie limit 1024 flows 1024 target 5ms ecn 2>/dev/null || true
 			else
 				cake_dev="eth1"
-				tc qdisc replace dev eth1 root cake bandwidth "${ul_kbps}kbit" diffserv3 triple-isolate nonat nowash ack-filter split-gso rtt 100ms noatm overhead 30 mpu 64 2>/dev/null || \
+				tc qdisc replace dev eth1 root cake bandwidth "${ul_kbps}kbit" diffserv4 triple-isolate nat nowash ack-filter split-gso rtt 60ms noatm overhead 30 mpu 64 2>/dev/null || \
 					tc qdisc replace dev eth1 root fq_pie limit 1024 flows 1024 target 5ms ecn 2>/dev/null || true
 			fi
 
@@ -259,11 +265,19 @@ apply_qos() {
 		fi
 
 		if [ "$1" != "boot" ]; then
+			wan_l2_dev=$(uci -q get network.wan.device || uci -q get network.wan.ifname)
+			[ -n "$wan_l2_dev" ] || wan_l2_dev="eth1.35"
+			if [ "$wan_l2_dev" = "pppoe-wan" ]; then
+				wan_if_expr='"pppoe-wan"'
+			else
+				wan_if_expr="{ \"${wan_l2_dev}\", \"pppoe-wan\" }"
+			fi
 			nft flush chain inet fw4 mangle_forward 2>/dev/null || true
 			if [ "$enabled" = "1" ] && [ -f "$MANGLE_NFT" ]; then
 				awk '!/^#/ && NF {print "add rule inet fw4 mangle_forward " $0}' "$MANGLE_NFT" | nft -f - 2>/dev/null || true
 			fi
-			nft add rule inet fw4 mangle_forward 'iifname { "eth1.35", "pppoe-wan" } tcp flags & (fin | syn | rst) == syn tcp option maxseg size set rt mtu comment "!fw4: Zone wan IPv4/IPv6 ingress MTU fixing"' 2>/dev/null || true
+			nft add rule inet fw4 mangle_forward "iifname ${wan_if_expr} tcp flags & (fin | syn | rst) == syn tcp option maxseg size set rt mtu comment \"!fw4: Zone wan IPv4/IPv6 ingress MTU fixing\"" 2>/dev/null || true
+			nft add rule inet fw4 mangle_forward "oifname ${wan_if_expr} tcp flags & (fin | syn | rst) == syn tcp option maxseg size set rt mtu comment \"!fw4: Zone wan IPv4/IPv6 egress MTU fixing\"" 2>/dev/null || true
 		fi
 		[ -x /etc/econet-qos-fw4.sh ] && /etc/econet-qos-fw4.sh
 	else

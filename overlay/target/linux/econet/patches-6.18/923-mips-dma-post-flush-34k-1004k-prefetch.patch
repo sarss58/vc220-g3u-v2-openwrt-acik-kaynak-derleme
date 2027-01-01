@@ -1,0 +1,17 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] mips: dma: enable post-DMA cache flush for CPU_34K and CPU_1004K
+
+EN751221 (MIPS 34Kc) can speculatively prefetch lines into D-cache during DMA.
+Ensure cpu_needs_post_dma_flush() returns true for CPU_34K and CPU_1004K.
+
+--- a/arch/mips/mm/dma-noncoherent.c
++++ b/arch/mips/mm/dma-noncoherent.c
+@@ -33,6 +33,8 @@
+ 	case CPU_BMIPS5000:
+ 	case CPU_LOONGSON2EF:
+ 	case CPU_XBURST:
++	case CPU_34K:
++	case CPU_1004K:
+ 		return true;
+ 	default:
+ 		/*

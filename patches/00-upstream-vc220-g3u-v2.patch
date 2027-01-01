@@ -712,7 +712,7 @@ diff --git a/target/linux/econet/image/en751221.mk b/target/linux/econet/image/e
 index ec96a5a..81eaca9 100644
 --- a/target/linux/econet/image/en751221.mk
 +++ b/target/linux/econet/image/en751221.mk
-@@ -92,3 +92,26 @@ define Device/zyxel_pmg5617ga
+@@ -92,3 +92,27 @@ define Device/zyxel_pmg5617ga
    DEVICE_PACKAGES := kmod-usb3 kmod-mt7603 kmod-mt76x2
  endef
  TARGET_DEVICES += zyxel_pmg5617ga
@@ -726,6 +726,7 @@ index ec96a5a..81eaca9 100644
 +  PAGESIZE := 2048
 +  UBINIZE_OPTS := -E 5
 +  KERNEL_LOADADDR := 0x80020000
++  KERNEL_SIZE := 4223k
 +  KERNEL := kernel-bin | append-dtb | lzma
 +  KERNEL_INITRAMFS := kernel-bin | append-dtb
 +  TPLINK_FLASHLAYOUT := vc220g3u

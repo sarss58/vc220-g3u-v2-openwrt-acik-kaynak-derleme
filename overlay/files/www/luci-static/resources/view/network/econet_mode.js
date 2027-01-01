@@ -233,17 +233,19 @@ return view.extend({
 
 	pollRepeaterAndRedirect: function(recoveryHost, titleOverride) {
 		var self = this;
+		var repFallbackHost = self.stripCidr(uci.get('econet_mode', 'device', 'rep_lan_ip'), '192.168.2.1');
 		var recoveryUrl = window.location.protocol + '//' + recoveryHost + '/cgi-bin/luci/admin/network/econet_mode';
+		var repFallbackUrl = window.location.protocol + '//' + repFallbackHost + '/cgi-bin/luci/admin/network/econet_mode';
 		var statusEl = E('p', { 'class': 'spinning' }, 'Üst Wi-Fi ağına bağlanılıp yeni yönetim IP adresi alınıyor...');
 		var linkBox = E('div', { 'style': 'margin-top:10px;font-size:13px;color:#475569;' }, [
-			'Lütfen bekleyin (en fazla ~25 sn). Bağlantı kurulamazsa kurtarma adresi: ',
+			'Lütfen bekleyin (en fazla ~33 sn). Bağlantı kurulamazsa kurtarma adresi: ',
 			E('a', { 'href': recoveryUrl, 'style': 'font-weight:bold;' }, recoveryUrl)
 		]);
 
 		ui.showModal(titleOverride || 'Kablosuz Köprüye Bağlanılıyor', [ statusEl, linkBox ]);
 
 		var attempts = 0;
-		var maxAttempts = 18;
+		var maxAttempts = 25;
 		var timer = null;
 		var finished = false;
 
@@ -287,19 +289,27 @@ return view.extend({
 				if (attempts >= maxAttempts) {
 					finished = true;
 					statusEl.className = '';
-					statusEl.textContent = 'Üst ağa henüz bağlanılamadı. Şifreyi veya sinyal gücünü kontrol etmek için kurtarma adresini açın:';
+					statusEl.textContent = 'Üst ağa henüz bağlanılamadı veya geçiş penceresi aşıldı. Şifreyi / sinyal gücünü kontrol etmek için kurtarma adresini açın:';
 					linkBox.innerHTML = '';
 					linkBox.appendChild(E('p', { 'style': 'margin:8px 0 0 0;' }, [
-						E('a', { 'href': recoveryUrl, 'style': 'font-size:15px;font-weight:bold;' }, recoveryUrl)
+						E('span', { 'style': 'font-size:12px;color:#475569;' }, 'Yönetim / Kurtarma IP (rep_lan_ip): '),
+						E('a', { 'href': repFallbackUrl, 'style': 'font-size:15px;font-weight:bold;' }, repFallbackUrl)
 					]));
+					if (recoveryUrl !== repFallbackUrl) {
+						linkBox.appendChild(E('p', { 'style': 'margin:6px 0 0 0;font-size:12px;color:#475569;' }, [
+							'Alternatif adres: ',
+							E('a', { 'href': recoveryUrl, 'style': 'font-weight:bold;' }, recoveryUrl)
+						]));
+					}
 					return;
 				}
-				timer = window.setTimeout(check, 1500);
+				var nextDelay = (attempts < 10) ? 1000 : 1500;
+				timer = window.setTimeout(check, nextDelay);
 			});
 		};
 
-		// Servis yenilemesinin baslamasi icin 3 sn bekle, sonra wwan IP yokla
-		timer = window.setTimeout(check, 3000);
+		// Dar 192.168.1.1 -> 192.168.2.1 gecis penceresini yakalamak icin 1 sn sonra sik yoklamaya basla
+		timer = window.setTimeout(check, 1000);
 		return timer;
 	},
 
@@ -408,11 +418,19 @@ return view.extend({
 
 		var doConnect = function() {
 			var keyVal = isOpen ? '' : (passInput.value || '');
-			if (!isOpen && keyVal.length < 8) {
-				errBox.textContent = 'Wi-Fi şifresi en az 8 karakter olmalıdır.';
-				errBox.style.display = 'block';
-				passInput.focus();
-				return;
+			if (!isOpen) {
+				if (keyVal.length < 8) {
+					errBox.textContent = 'Wi-Fi şifresi en az 8 karakter olmalıdır.';
+					errBox.style.display = 'block';
+					passInput.focus();
+					return;
+				}
+				if (keyVal.length > 63 && !/^[0-9a-fA-F]{64}$/.test(keyVal)) {
+					errBox.textContent = 'Wi-Fi şifresi en fazla 63 karakter (veya tam 64 hex karakter) olabilir.';
+					errBox.style.display = 'block';
+					passInput.focus();
+					return;
+				}
 			}
 			errBox.style.display = 'none';
 
@@ -851,9 +869,20 @@ return view.extend({
 				showErr('Geçerli bir Yönetim / Kurtarma IP/CIDR adresi girin.');
 				return null;
 			}
-			if (repBridgeSel.value === 'relay' && repUp && wwanIp !== '-' && self.sameSubnet24(ip, wwanIp)) {
-				showErr('Şeffaf Köprü (relayd) modunda Yönetim / Kurtarma IP\'si üst ağ (' + wwanIp + ') ile aynı /24 bloğunda olamaz. Örnek: 192.168.2.1/24');
+			if (repUp && wwanIp !== '-' && self.sameSubnet24(ip, wwanIp)) {
+				showErr((repBridgeSel.value === 'relay' ? 'Şeffaf Köprü (relayd)' : 'Router / NAT') + ' modunda Yönetim / Kurtarma IP\'si üst ağ (' + wwanIp + ') ile aynı /24 bloğunda olamaz. Örnek: 192.168.2.1/24');
 				return null;
+			}
+			if (!repUp) {
+				var gwRef = self.stripCidr(uci.get('network', 'lan', 'gateway'), '');
+				var lanRef = self.stripCidr(uci.get('network', 'lan', 'ipaddr'), '');
+				var refIp = self.validIpv4(gwRef) ? gwRef : (self.validIpv4(lanRef) ? lanRef : '');
+				var refLabel = self.validIpv4(gwRef) ? 'mevcut ağ geçidi' : 'mevcut LAN IP';
+				if (refIp && self.sameSubnet24(ip, refIp)) {
+					ui.addNotification(null, E('p', 'Uyarı: Seçtiğiniz Yönetim / Kurtarma IP (' + ip + '), ' + refLabel + ' (' + refIp + ') ile aynı /24 alt ağ bloğundadır. Üst ağınız da aynı bloktaysa çakışma olmaması için farklı bir blok (ör. 192.168.2.1/24) kullanın.'), 'warning');
+				} else if (repBridgeSel.value === 'relay') {
+					ui.addNotification(null, E('p', 'Bilgi: Üst ağ henüz bağlı olmadığı için /24 alt ağ çakışması tam doğrulanamıyor. Üst modeminiz 192.168.1.x ise Yönetim IP\'sinin farklı blokta (ör. 192.168.2.1/24) olduğundan emin olun.'), 'info');
+				}
 			}
 			var apSsid = (repApSsidInput.value || '').trim();
 			var apEnc = repApEncSel.value;
@@ -866,9 +895,15 @@ return view.extend({
 				showErr('Uplink radyosunda da AP açıldığında "_EXT" ekiyle toplam Wi-Fi adı en fazla 32 bayt olabilir (en çok 28 karakter önerilir).');
 				return null;
 			}
-			if (apSsid && apEnc !== 'none' && apKey.length < 8) {
-				showErr('Yerel yayın şifresi en az 8 karakter olmalıdır.');
-				return null;
+			if (apSsid && apEnc !== 'none') {
+				if (apKey.length < 8) {
+					showErr('Yerel yayın şifresi en az 8 karakter olmalıdır.');
+					return null;
+				}
+				if (apKey.length > 63 && !/^[0-9a-fA-F]{64}$/.test(apKey)) {
+					showErr('Yerel yayın şifresi en fazla 63 karakter (veya tam 64 hex karakter) olabilir.');
+					return null;
+				}
 			}
 			var opts = {
 				rep_bridge_type: repBridgeSel.value,
@@ -935,6 +970,41 @@ return view.extend({
 			'style': 'width:100%;max-width:340px;',
 			'value': repLanIpVal
 		});
+		var repSubnetWarn = E('div', {
+			'style': 'display:none;background:#fef3c7;border:1px solid #fde68a;border-left:4px solid #d97706;padding:8px 10px;border-radius:4px;margin-bottom:12px;font-size:12px;line-height:1.45;color:#78350f;'
+		}, '');
+		var updateRepSubnetWarn = function() {
+			var cand = self.addCidr(repLanIpInput.value, '192.168.2.1/24');
+			if (!self.validCidr4(cand)) {
+				repSubnetWarn.style.display = 'none';
+				return;
+			}
+			if (repUp && wwanIp !== '-') {
+				if (self.sameSubnet24(cand, wwanIp)) {
+					repSubnetWarn.textContent = 'Alt ağ çakışması: Yönetim / Kurtarma IP (' + cand + ') aktif üst ağ (' + wwanIp + ') ile aynı /24 bloğunda! Farklı bir blok (ör. 192.168.2.1/24) girin.';
+					repSubnetWarn.style.display = 'block';
+				} else {
+					repSubnetWarn.style.display = 'none';
+				}
+				return;
+			}
+			var gwRef = self.stripCidr(uci.get('network', 'lan', 'gateway'), '');
+			var lanRef = self.stripCidr(uci.get('network', 'lan', 'ipaddr'), '');
+			var refIp = self.validIpv4(gwRef) ? gwRef : (self.validIpv4(lanRef) ? lanRef : '');
+			var refLabel = self.validIpv4(gwRef) ? 'mevcut ağ geçidi' : 'mevcut LAN IP';
+			if (refIp && self.sameSubnet24(cand, refIp)) {
+				repSubnetWarn.textContent = 'Alt ağ çakışma uyarısı: ' + cand + ' adresi ' + refLabel + ' (' + refIp + ') ile aynı /24 bloğunda. Üst ağınız da bu bloktaysa çakışma olmaması için farklı bir blok (ör. 192.168.2.1/24) kullanın.';
+				repSubnetWarn.style.display = 'block';
+			} else if (repBridgeSel.value === 'relay') {
+				repSubnetWarn.textContent = 'Üst ağ henüz bağlı olmadığı için /24 çakışma kontrolü geçici olarak ' + (refIp ? (refLabel + ' (' + refIp + ')') : 'bilinmeyen üst ağ') + ' üzerinden yapılıyor. Üst ağınızla farklı blokta (ör. 192.168.2.1/24) kalın.';
+				repSubnetWarn.style.display = 'block';
+			} else {
+				repSubnetWarn.style.display = 'none';
+			}
+		};
+		repLanIpInput.addEventListener('input', updateRepSubnetWarn);
+		repBridgeSel.addEventListener('change', updateRepSubnetWarn);
+		updateRepSubnetWarn();
 		var repApSsidInput = E('input', {
 			'type': 'text',
 			'class': 'cbi-input-text',
@@ -981,7 +1051,8 @@ return view.extend({
 			E('h3', { 'style': 'margin-top:0;color:#4c1d95;' }, 'Kablosuz Köprü (Wi-Fi Tekrarlayıcı) Ayarları'),
 			E('div', { 'style': 'padding:12px 14px;background:#f5f3ff;border:1px solid #ddd6fe;border-left:4px solid #7c3aed;border-radius:4px;margin-bottom:14px;' }, repStatusChildren),
 			self.buildField('Köprü Alt Modu', repBridgeSel, 'Router / NAT en kararlı moddur (ayrı alt ağ, DHCP ve NAT; yurt/otel/giriş ekranı uyumlu). Üst modemle aynı IP bloğu gerekiyorsa Şeffaf Köprü (relayd) seçin.'),
-			self.buildField('Yönetim / Kurtarma IP (CIDR)', repLanIpInput, 'Üst modemle çakışmaması için farklı blok önerilir (varsayılan: 192.168.2.1/24).'),
+			self.buildField('Yönetim / Kurtarma IP (CIDR)', repLanIpInput, 'Üst modemle çakışmaması için farklı /24 bloğu kullanın (varsayılan: 192.168.2.1/24).'),
+			repSubnetWarn,
 			self.buildField('Yerel Yayın Wi-Fi Adı (İsteğe Bağlı)', repApSsidInput, 'Doldurursanız bu modemin yayını otomatik oluşturulur. Boş bırakılırsa mevcut Kablosuz ayarlarınız korunur.'),
 			self.buildField('Yerel Yayın Şifrelemesi', repApEncSel),
 			repKeyRow,

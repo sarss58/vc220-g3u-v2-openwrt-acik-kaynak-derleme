@@ -93,10 +93,13 @@ get_rep_lan_ip() {
 }
 
 ensure_rep_lan_ip() {
-	local rep_ip cur_ip
+	local rep_ip cur_ip cur_cnt rep_norm cur_norm
 	rep_ip=$(get_rep_lan_ip)
 	cur_ip=$(uci -q get network.lan.ipaddr)
-	if [ "$cur_ip" != "$rep_ip" ]; then
+	cur_cnt=$(echo "$cur_ip" | awk '{print NF}')
+	rep_norm=$(strip_cidr "$(echo "$rep_ip" | awk '{print $1}')")
+	cur_norm=$(strip_cidr "$(echo "$cur_ip" | awk '{print $1}')")
+	if [ "$cur_cnt" != "1" ] || [ "$cur_norm" != "$rep_norm" ]; then
 		uci -q delete network.lan.ipaddr || true
 		uci add_list "network.lan.ipaddr=$rep_ip"
 		return 0

@@ -1,5 +1,11 @@
 # TP-Link VC220-G3u v2 — Açık Kaynak OpenWrt 6.18.39 Derleme Deposu
 
+## Proje Hakkında ve Teşekkür
+
+Bu proje; hiçbir maddi beklenti olmadan, hiçbir maddi getiri sağlamadan ve herhangi bir bağış ya da ücret alınmadan, tamamen eğitim amaçlı, gönüllü olarak ve kişisel gelişim adına geliştirilmiştir. Herkesin faydalanabilmesi için ücretsiz ve açık kaynak olarak paylaşılmıştır.
+
+Projenin gelişmesinde fikriyle, testiyle, geri bildirimiyle ve katkısıyla emeği geçen başta **Recep Baltaş**, **noper** ve **erkanagri** olmak üzere, adını hatırladığımız ve burada anamadığımız tüm topluluk üyelerine gönülden teşekkür ederiz.
+
 Bu depo, **TP-Link VC220-G3u v2** (EcoNet EN751221) için sıfırdan temiz **OpenWrt 6.18.39** imajı derlemek ve kendi paket/sürücü geliştirmelerinizi eklemek için hazırlanmış katman (overlay + patch) kaynağıdır. Hiçbir kişisel ayar, PPPoE bilgisi, Wi-Fi şifresi, MAC adresi veya seri numarası içermez.
 
 > [!NOTE]
@@ -14,11 +20,11 @@ Bu depo, **TP-Link VC220-G3u v2** (EcoNet EN751221) için sıfırdan temiz **Ope
 ## Donanım ve İmaj Özellikleri
 
 - **SoC / Donanım:** EcoNet EN751221 (`VC220-G3u v2 00000001`), 128 MB RAM / 128 MB SPI-NAND
-- **Çekirdek & OpenWrt:** Linux `6.18.39` (baz OpenWrt commit: `ba9f212b567ee1cda360ba1fdb98629862ec974b`) — **V3.7.3** (28.12.2026)
-- **Ağ, Hızlandırma & QoS:** MT7530 4-port DSA (`lan1`, `lan2`, `lan3`, `wan`), QDMA verim düzeltmeleri, donanımsal PPE HWNAT / `fw4` VLAN offload, asimetrik hibrit QoS (`07-econet-eth-qos-hybrid.patch`, `08-econet-eth-qdma-aqm.patch`, `CAKE` + `QDMA0` AQM + Wi-Fi `TBF/fq_codel`)
-- **DSL:** VDSL2 PTM + ADSL2+ (`ecnt_dmt_612` + `econet_ptm`), sıfır-`dmesg` ek istatistikler (`xTU-C Vendor ID`, `Bitswap`, `RA Mode`, `INP`, `FECS`, `LOSS`), **`Durum → xDSL → SNR Ayarları`** sekmesi (`Q9 = dB × 512`, `multimode` öncesi, `restart` sonrası `eth1 up`) ve canlı `rpcd` `dsl.uc`
-- **Kablosuz (Wi-Fi) & Kararlılık:** 2.4 GHz (`MT7603E`, `904` deadlock + `905` `Beacon stuck` / `skb` sızıntı düzeltmesi) & 5 GHz (`MT7663`, DFS dışı `36–48`), tek tıkla `DSL / AP / Kablosuz Köprü` (`Router/NAT` + `relayd`), paralel çift bant tarama (`econet-wifi-scan`), `Hızlı Wi-Fi Ayarları` ve `econet-guard`
-- **SPI-NAND & Arayüz:** 2020 parti `ESMT F50L1G41A` (`0xc8:0x21`) + `en75_bmt` ayrık OOB desteği (`922-mtd-spinand-esmt-add-f50l1g41a.patch`), reset butonu uyumluluk düzeltmesi (`gpio0 0`), `uhttpd` statik dosya `no-cache` (`900-nocache-static-ui.patch`) ve `view.ut` önbellek kırma
+- **Çekirdek & OpenWrt:** Linux `6.18.39` (`1-VPE`, baz OpenWrt commit: `ba9f212b567ee1cda360ba1fdb98629862ec974b`) — **V3.7.4** (01.01.2027), MIPS32 34Kc `arch_sync_dma_for_cpu` post-DMA flush (`923`), `KERNEL_SIZE := 4223k`
+- **Ağ, Hızlandırma & QoS:** MT7530 4-port DSA (`920` + `MT7530_CKGCR` clock gating temizliği), `econet-eth` (`06`/`09`/`10` PPE hız sınırlama & cache guard), `firewall4` 802.1Q VLAN devtype (`001`), `99-vc220-ppe-fw4` kullanıcı offload koruma, `99-vc220-tuning`, oyun odaklı hibrit QoS (`CAKE diffserv4 nat rtt 60ms`, `eth0 fq_codel 5ms/100ms ecn`, korumalı `30000-35000` oyun UDP, çift yönlü WAN MTU fixing, `noqueue` Wi-Fi, AP AQL `2500/8500`, `net.core.netdev_budget=300`, `wan.ipv6='0'`)
+- **DSL:** VDSL2 PTM + ADSL2+ (`ecnt_dmt_612` + `prepare_dmt_obj.sh` SHA-256 kilidi + `econet_ptm`), sıfır-`dmesg` ek istatistikler (`xTU-C Vendor ID`, `Bitswap`, `RA Mode`, `INP`, `FECS`, `LOSS`), `ecnt_dsl.init` resmi `32767` DSLAM sıfırlama sentineli, tek tık **`Durum → xDSL → SNR Ayarları`** (`snr.js`), `97-vc220-dsl-board` (`network.dsl=dsl`) ve canlı `rpcd` `dsl.uc`
+- **Kablosuz (Wi-Fi) & Kararlılık:** 2.4 GHz (`MT7603E`: `904` deadlock, `905` `beacon_stuck_cnt` fix, `906` `set_key`/PN race, `907` watchdog/`failed_pse_reset_attempts`/`WPDMA_RST_IDX`/`set_channel`, `908` async start, `909` WCID/`mt7615`, `910` `MT7663` kanal koruma, `911` upstream *dead broadcast recovery* + `41b98d773f` + `ed62359710` + `c50f17ec04` + `REMAP_2` spinlock) & 5 GHz (`MT7663`, DFS dışı `36–48`), `econet-guard` 2 kademeli 2.4 GHz güvenlik ağı, `HT20` varsayılan + yetim `wwan2` temizliği + `98-econet-relayd` IP normalizasyonu
+- **SPI-NAND & Arayüz:** 2020 parti `ESMT F50L1G41A` (`0xc8:0x21`) + `en75_bmt` ayrık OOB desteği (`922-mtd-spinand-esmt-add-f50l1g41a.patch`), reset butonu uyumluluk düzeltmesi (`gpio0 0`), `uhttpd` temiz statik `no-cache` (`900-nocache-static-ui.patch`, çift `view.ut` kaldırıldı)
 - **Paketler & Sistem:** Türkçe LuCI, USB depolama (`vfat`/`ext4`), USB yazıcı sunucusu (`p910nd` + `luci-app-p910nd`), ayarları koruyan Dual-Boot `sysupgrade` (`tclinux_2` / `ubi`) ve stok yazılıma dönüş (`en75_chboot factory && reboot`)
 
 ---

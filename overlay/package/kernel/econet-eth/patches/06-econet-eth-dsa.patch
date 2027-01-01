@@ -202,12 +202,12 @@
 -
  	guard(spinlock)(&port->reg_lock);
 +	if (netdev_uses_dsa(dev)) {
-+		en75_wreg(1U, &port->regs->stag_en);
++		en75_wreg((en75_rreg(&port->regs->stag_en) & ~(u32)BIT(0)) | 1U, &port->regs->stag_en);
 +		vlan = en75_rreg(&port->regs->vlan);
 +		set_gdm_vlan_ttx(&vlan, true);
 +		en75_wreg(vlan, &port->regs->vlan);
 +	} else {
-+		en75_wreg(0U, &port->regs->stag_en);
++		en75_wreg(en75_rreg(&port->regs->stag_en) & ~(u32)BIT(0), &port->regs->stag_en);
 +		vlan = en75_rreg(&port->regs->vlan);
 +		set_gdm_vlan_ttx(&vlan, false);
 +		en75_wreg(vlan, &port->regs->vlan);

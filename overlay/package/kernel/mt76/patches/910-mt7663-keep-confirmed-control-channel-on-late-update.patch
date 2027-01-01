@@ -1,0 +1,52 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: mt7663: avoid caching the previous channel after a switch
+
+SPDX-License-Identifier: BSD-3-Clause-Clear
+
+The non-offload RX filter drops frames whose channel differs from chfreq.
+Use the acknowledged control channel for MT7663 N9 even when the register
+still contains a stale nonzero value. Keep the normal hardware read for
+other firmware and chips. Leave failed MCU commands on their error path.
+
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -317,14 +317,20 @@
+ 	mt7615_mac_reset_counters(phy);
+ 	phy->noise = 0;
+ 	{
+-		u32 ch = phy->mt76->chandef.chan->hw_value;
+-
+-		if (is_mt7663(&dev->mt76) && !mt7615_firmware_offload(dev))
+-			mt76_poll_msec(dev, MT_CHFREQ(ext_phy), 0xff, ch, 50);
+-		phy->chfreq = mt76_rr(dev, MT_CHFREQ(ext_phy)) & 0xff;
+-		if (is_mt7663(&dev->mt76) && !mt7615_firmware_offload(dev) &&
+-		    !phy->chfreq)
+-			phy->chfreq = ch;
++		u8 ch = phy->mt76->chandef.chan->hw_value;
++
++		if (is_mt7663(&dev->mt76) && !mt7615_firmware_offload(dev)) {
++			/* CHANNEL_SWITCH succeeded. A late N9 register update
++			 * can still show the previous, nonzero channel.
++			 */
++			if (!mt76_poll_msec(dev, MT_CHFREQ(ext_phy), 0xff, ch, 50))
++				dev_warn_ratelimited(dev->mt76.dev,
++						     "MT7663: delayed channel update, using channel %u\n",
++						     ch);
++		} else {
++			ch = mt76_rr(dev, MT_CHFREQ(ext_phy)) & 0xff;
++		}
++		WRITE_ONCE(phy->chfreq, ch);
+ 	}
+ 
+ out:
+--- a/mt7615/mac.c
++++ b/mt7615/mac.c
+@@ -500,7 +500,7 @@
+ 		status->phy_idx = phy_idx;
+ 	}
+ 
+-	if (!mt7615_firmware_offload(dev) && chfreq != phy->chfreq)
++	if (!mt7615_firmware_offload(dev) && chfreq != READ_ONCE(phy->chfreq))
+ 		return -EINVAL;
+ 
+ 	mt7615_get_status_freq_info(dev, mphy, status, chfreq);

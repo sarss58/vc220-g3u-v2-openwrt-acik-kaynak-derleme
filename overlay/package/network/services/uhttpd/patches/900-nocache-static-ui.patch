@@ -1,9 +1,9 @@
 From: EcoNet VC220-G3u <dev@local>
-Subject: [PATCH] file: disable browser caching for UI scripts, styles, JSON and HTML
+Subject: [PATCH] file: revalidate static UI assets with ETag/304 support
 
 --- a/file.c
 +++ b/file.c
-@@ -336,11 +336,33 @@
+@@ -336,6 +336,24 @@
  	return (char *) blobmsg_data(cl->dispatch.file.hdr[idx]);
  }
  
@@ -28,29 +28,31 @@ Subject: [PATCH] file: disable browser caching for UI scripts, styles, JSON and 
  static void uh_file_response_ok_hdrs(struct client *cl, struct stat *s)
  {
  	char buf[128];
- 
--	if (s) {
-+	if (cl->dispatch.no_cache) {
-+		ustream_printf(cl->us, "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n");
-+		ustream_printf(cl->us, "Pragma: no-cache\r\n");
-+		ustream_printf(cl->us, "Expires: 0\r\n");
-+	} else if (s) {
- 		ustream_printf(cl->us, "ETag: %s\r\n", uh_file_mktag(s, buf, sizeof(buf)));
+@@ -345,6 +363,8 @@
  		ustream_printf(cl->us, "Last-Modified: %s\r\n",
  			       uh_file_unix2date(s->st_mtime, buf, sizeof(buf)));
-@@ -618,6 +640,11 @@
+ 	}
++	if (cl->dispatch.no_cache)
++		ustream_printf(cl->us, "Cache-Control: no-cache, must-revalidate\r\n");
+ 	ustream_printf(cl->us, "Date: %s\r\n",
+ 		       uh_file_unix2date(time(NULL), buf, sizeof(buf)));
+ }
+@@ -618,14 +638,21 @@
  
  static void uh_file_data(struct client *cl, struct path_info *pi, int fd)
  {
 +	bool saved_no_cache = cl->dispatch.no_cache;
++	bool revalidate = !saved_no_cache && uh_file_is_no_cache_path(pi->name);
 +
-+	if (uh_file_is_no_cache_path(pi->name))
++	if (revalidate)
 +		cl->dispatch.no_cache = true;
 +
  	/* test preconditions */
- 	if (!cl->dispatch.no_cache &&
+-	if (!cl->dispatch.no_cache &&
++	if (!saved_no_cache &&
  	    (!uh_file_if_modified_since(cl, &pi->stat) ||
-@@ -626,6 +653,7 @@
+ 	     !uh_file_if_match(cl, &pi->stat) ||
+ 	     !uh_file_if_range(cl, &pi->stat) ||
  	     !uh_file_if_unmodified_since(cl, &pi->stat) ||
  	     !uh_file_if_none_match(cl, &pi->stat))) {
  		ustream_printf(cl->us, "\r\n");
@@ -58,7 +60,7 @@ Subject: [PATCH] file: disable browser caching for UI scripts, styles, JSON and 
  		uh_request_done(cl);
  		close(fd);
  		return;
-@@ -633,6 +661,7 @@
+@@ -633,6 +660,7 @@
  
  	/* write status */
  	uh_file_response_200(cl, &pi->stat);

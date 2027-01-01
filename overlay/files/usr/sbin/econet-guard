@@ -1,7 +1,9 @@
 #!/bin/sh
-# EcoNet VC220-G3u v2 Saglik ve Kararlilik Bekcisi (V3.7.2)
+# EcoNet VC220-G3u v2 Saglik ve Kararlilik Bekcisi (V3.7.5)
 # - OOM koruma (-900) ve dusuk bellek temizligi
 # - LuCI / rpcd / uhttpd saglik kontrolu (sysupgrade sirasinda devre disi)
+# - mt7603e (phy0) 2 kademeli Beacon stuck guvenlik agi (circuit breaker):
+#   Kademe 1 cerrahi PSE reset (reset_test=5), Kademe 2 guvenli wifi up radio0
 # - Aktif STA (kablosuz kopru) varken ASLA toplu wpad restart atmaz;
 #   aktif arayuzu olmayan radyoda bosuna wpad restart dongusune girmez.
 
@@ -14,11 +16,27 @@ last_cache_drop=0
 last_phy0_mcu=0
 last_phy0_beacon=0
 last_phy0_bcn_log=0
+last_r0_ap_drop_log=0
+phy0_mcu_init=0
+phy0_bcn_init=0
+bcn_stuck_streak=0
+bcn_tier1_tried=0
+bcn_t1_win=0
+bcn_t1_count=0
+bcn_t1_last=0
+bcn_t2_win=0
+bcn_t2_count=0
+bcn_t2_last=0
+last_bcn_t1_cb_log=0
+last_bcn_t1_err_log=0
+last_bcn_t2_cb_log=0
+last_bcn_mcu_skip_log=0
+last_bcn_sta_skip_log=0
 
 is_upgrading() {
 	[ -f /tmp/sysupgrade.tgz ] && return 0
 	[ -d /tmp/root ] && return 0
-	ps w 2>/dev/null | grep -q '[s]ysupgrade\|[d]o_stage2' && return 0
+	ps w 2>/dev/null | grep -Eq '[s]ysupgrade|[d]o_stage2' && return 0
 	return 1
 }
 
@@ -32,33 +50,166 @@ protect_daemons() {
 }
 
 check_mt7603_health() {
-	local f="/sys/kernel/debug/ieee80211/phy0/mt76/reset" cur bcn now
+	local f="/sys/kernel/debug/ieee80211/phy0/mt76/reset"
+	local reset_test="/sys/kernel/debug/ieee80211/phy0/mt76/reset_test"
+	local cur_mcu cur_bcn prev_bcn now mcu_delta=0 bcn_delta=0
+	local r0_status r0_disabled r0_up
+
 	[ -r "$f" ] || return 0
-	cur=$(awk -F: '/MCU hang:/{gsub(/[[:space:]]/,"",$2); print $2}' "$f" 2>/dev/null)
-	case "$cur" in
+	now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+	case "$now" in
+		""|*[!0-9]*) now=0 ;;
+	esac
+
+	cur_mcu=$(awk -F: '/MCU hang:/{gsub(/[[:space:]]/,"",$2); print $2}' "$f" 2>/dev/null)
+	case "$cur_mcu" in
 		""|*[!0-9]*) ;;
 		*)
-			if [ "$cur" -gt "$last_phy0_mcu" ]; then
+			if [ "$phy0_mcu_init" -eq 0 ]; then
+				mcu_delta=0
+				phy0_mcu_init=1
+			elif [ "$cur_mcu" -ge "$last_phy0_mcu" ]; then
+				mcu_delta=$((cur_mcu - last_phy0_mcu))
+			else
+				mcu_delta=0
+			fi
+			if [ "$mcu_delta" -gt 0 ]; then
 				# mt7603e MCU kilitlenmesinde wifi up radio0 hostapd'yi D-sleep'e sokabildigi icin yalnizca uyari logla.
-				logger -t econet-guard "UYARI: mt7603e (phy0) MCU hang sayaci artti (${last_phy0_mcu} -> ${cur}); yeniden baslatma gerekebilir."
-				last_phy0_mcu="$cur"
+				logger -t econet-guard "UYARI: mt7603e (phy0) MCU hang sayaci artti (${last_phy0_mcu} -> ${cur_mcu}, delta=${mcu_delta}); yeniden baslatma gerekebilir."
 			fi
+			last_phy0_mcu="$cur_mcu"
 			;;
 	esac
-	bcn=$(awk -F: '/Beacon stuck:/{gsub(/[[:space:]]/,"",$2); print $2}' "$f" 2>/dev/null)
-	case "$bcn" in
-		""|*[!0-9]*) ;;
+
+	cur_bcn=$(awk -F: '/Beacon stuck:/{gsub(/[[:space:]]/,"",$2); print $2}' "$f" 2>/dev/null)
+	case "$cur_bcn" in
+		""|*[!0-9]*)
+			bcn_stuck_streak=0
+			bcn_tier1_tried=0
+			return 0
+			;;
 		*)
-			if [ "$bcn" -gt "$last_phy0_beacon" ]; then
-				now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
-				if [ "$last_phy0_beacon" -eq 0 ] || [ $((now - last_phy0_bcn_log)) -ge 300 ]; then
-					logger -t econet-guard "UYARI: mt7603e (phy0) Beacon stuck sayaci artti (${last_phy0_beacon} -> ${bcn}); surucu kurtarmasi devrede."
-					last_phy0_bcn_log="$now"
-				fi
-				last_phy0_beacon="$bcn"
+			if [ "$phy0_bcn_init" -eq 0 ]; then
+				bcn_delta=0
+				phy0_bcn_init=1
+			elif [ "$cur_bcn" -ge "$last_phy0_beacon" ]; then
+				bcn_delta=$((cur_bcn - last_phy0_beacon))
+			else
+				bcn_delta=0
 			fi
+			prev_bcn="$last_phy0_beacon"
+			last_phy0_beacon="$cur_bcn"
 			;;
 	esac
+
+	if command -v jsonfilter >/dev/null 2>&1; then
+		r0_status=$(ubus -t 4 call network.wireless status 2>/dev/null || true)
+		if [ -n "$r0_status" ]; then
+			r0_disabled=$(echo "$r0_status" | jsonfilter -e '@.radio0.disabled' 2>/dev/null)
+			r0_up=$(echo "$r0_status" | jsonfilter -e '@.radio0.up' 2>/dev/null)
+			if [ "$r0_disabled" = "true" ] || [ "$r0_up" = "false" ]; then
+				bcn_stuck_streak=0
+				bcn_tier1_tried=0
+				return 0
+			fi
+		fi
+	fi
+
+	if [ "$bcn_delta" -ge 12 ]; then
+		bcn_stuck_streak=$((bcn_stuck_streak + 1))
+	else
+		if [ "$bcn_delta" -ge 1 ]; then
+			if [ "$last_phy0_bcn_log" -eq 0 ] || [ $((now - last_phy0_bcn_log)) -ge 300 ]; then
+				logger -t econet-guard "UYARI: mt7603e (phy0) Beacon stuck sayaci artti (${prev_bcn} -> ${cur_bcn}, delta=${bcn_delta}); surucu kurtarmasi devrede."
+				last_phy0_bcn_log="$now"
+			fi
+		fi
+		bcn_stuck_streak=0
+		bcn_tier1_tried=0
+		return 0
+	fi
+
+	if [ "$bcn_stuck_streak" -lt 2 ]; then
+		if [ "$last_phy0_bcn_log" -eq 0 ] || [ $((now - last_phy0_bcn_log)) -ge 300 ]; then
+			logger -t econet-guard "UYARI: mt7603e (phy0) yuksek Beacon stuck artisi (${prev_bcn} -> ${cur_bcn}, delta=${bcn_delta}, streak=${bcn_stuck_streak}); bir sonraki dongude izlenecek."
+			last_phy0_bcn_log="$now"
+		fi
+		return 0
+	fi
+
+	# Saatlik pencere yonetimi (3600 sn)
+	if [ "$bcn_t1_win" -eq 0 ] || [ $((now - bcn_t1_win)) -ge 3600 ]; then
+		bcn_t1_count=0
+		bcn_t1_win="$now"
+	fi
+	if [ "$bcn_t2_win" -eq 0 ] || [ $((now - bcn_t2_win)) -ge 3600 ]; then
+		bcn_t2_count=0
+		bcn_t2_win="$now"
+	fi
+
+	# Kademe 2 Kontrolu (Once kontrol et: onceki dongude Kademe 1 denendi ve hala bcn_delta >= 12)
+	if [ "$bcn_tier1_tried" -eq 1 ]; then
+		if [ "$mcu_delta" -gt 0 ]; then
+			if [ "$last_bcn_mcu_skip_log" -eq 0 ] || [ $((now - last_bcn_mcu_skip_log)) -ge 300 ]; then
+				logger -t econet-guard "UYARI: mt7603e (phy0) MCU hang aktif (mcu_delta=${mcu_delta}, bcn_delta=${bcn_delta}, streak=${bcn_stuck_streak}); D-sleep riski nedeniyle wifi up radio0 calistirilmiyor."
+				last_bcn_mcu_skip_log="$now"
+			fi
+			return 0
+		fi
+		if radio_has_sta radio0; then
+			if [ "$last_bcn_sta_skip_log" -eq 0 ] || [ $((now - last_bcn_sta_skip_log)) -ge 300 ]; then
+				logger -t econet-guard "UYARI: mt7603e (phy0) Beacon stuck suruyor (delta=${bcn_delta}, streak=${bcn_stuck_streak}), ancak radio0 uzerinde aktif STA var; STA/repeater kopmasin diye wifi up radio0 calistirilmiyor."
+				last_bcn_sta_skip_log="$now"
+			fi
+			return 0
+		fi
+		if [ "$bcn_t2_count" -ge 2 ]; then
+			if [ "$last_bcn_t2_cb_log" -eq 0 ] || [ $((now - last_bcn_t2_cb_log)) -ge 300 ]; then
+				logger -t econet-guard "UYARI: mt7603e (phy0) Kademe 2 circuit breaker OPEN (saatlik=${bcn_t2_count}/2, delta=${bcn_delta}, streak=${bcn_stuck_streak}); wifi up radio0 durduruldu."
+				last_bcn_t2_cb_log="$now"
+			fi
+			return 0
+		fi
+		if [ "$bcn_t2_last" -ne 0 ] && [ $((now - bcn_t2_last)) -lt 600 ]; then
+			return 0
+		fi
+		logger -t econet-guard "UYARI: mt7603e (phy0) Kademe 1 PSE reset sonrasi Beacon stuck suruyor (delta=${bcn_delta}, streak=${bcn_stuck_streak}); Kademe 2 wifi up radio0 calistiriliyor ($((bcn_t2_count + 1))/2)."
+		wifi up radio0 >/dev/null 2>&1 || true
+		bcn_t2_count=$((bcn_t2_count + 1))
+		bcn_t2_last="$now"
+		bcn_tier1_tried=0
+		return 0
+	fi
+
+	# Kademe 1: Cerrahi PSE Reset (5 GHz 0 ms kesinti, aktif STA guvenli)
+	if [ "$bcn_t1_count" -ge 6 ]; then
+		if [ "$last_bcn_t1_cb_log" -eq 0 ] || [ $((now - last_bcn_t1_cb_log)) -ge 300 ]; then
+			logger -t econet-guard "UYARI: mt7603e (phy0) Kademe 1 circuit breaker OPEN (saatlik=${bcn_t1_count}/6, delta=${bcn_delta}, streak=${bcn_stuck_streak}); PSE reset durduruldu."
+			last_bcn_t1_cb_log="$now"
+		fi
+		return 0
+	fi
+	if [ "$bcn_t1_last" -ne 0 ] && [ $((now - bcn_t1_last)) -lt 120 ]; then
+		return 0
+	fi
+	if [ -w "$reset_test" ]; then
+		if echo 5 > "$reset_test" 2>/dev/null; then
+			bcn_t1_count=$((bcn_t1_count + 1))
+			bcn_t1_last="$now"
+			bcn_tier1_tried=1
+			logger -t econet-guard "UYARI: mt7603e (phy0) Beacon stuck firtinasi (delta=${bcn_delta}, streak=${bcn_stuck_streak}); Kademe 1 cerrahi PSE reset (reset_test=5) uygulandi (${bcn_t1_count}/6)."
+		else
+			if [ "$last_bcn_t1_err_log" -eq 0 ] || [ $((now - last_bcn_t1_err_log)) -ge 300 ]; then
+				logger -t econet-guard "UYARI: mt7603e (phy0) Kademe 1 PSE reset yazilamadi (${reset_test}, delta=${bcn_delta}, streak=${bcn_stuck_streak})."
+				last_bcn_t1_err_log="$now"
+			fi
+		fi
+	else
+		if [ "$last_bcn_t1_err_log" -eq 0 ] || [ $((now - last_bcn_t1_err_log)) -ge 300 ]; then
+			logger -t econet-guard "UYARI: mt7603e (phy0) Beacon stuck firtinasi (delta=${bcn_delta}, streak=${bcn_stuck_streak}), ancak ${reset_test} yazilabilir degil."
+			last_bcn_t1_err_log="$now"
+		fi
+	fi
 }
 
 check_mem() {
@@ -161,7 +312,7 @@ check_radio() {
 	local radio="$1"
 	local fail_var="$2"
 	local try_var="$3"
-	local status disabled pending up ap_if chan_ok cur_fail cur_try has_sta has_ap hapd_st hapd_cac
+	local status disabled pending up ap_if chan_ok cur_fail cur_try has_sta has_ap hapd_st hapd_cac now
 
 	status=$(ubus -t 4 call network.wireless status 2>/dev/null) || return 0
 	command -v jsonfilter >/dev/null 2>&1 || return 0
@@ -198,6 +349,22 @@ check_radio() {
 			fi
 		else
 			eval "$fail_var=0"
+			if [ "$radio" = "radio0" ] && [ "$has_ap" -eq 1 ]; then
+				ap_if=$(get_ap_ifname "$status" "$radio" || true)
+				chan_ok=1
+				if [ -n "$ap_if" ] && command -v iw >/dev/null 2>&1; then
+					iw dev "$ap_if" info 2>/dev/null | grep -q "channel " || chan_ok=0
+				fi
+				if [ -z "$ap_if" ] || [ "$chan_ok" -eq 0 ]; then
+					now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+					if [ "$last_r0_ap_drop_log" -eq 0 ] || [ $((now - last_r0_ap_drop_log)) -ge 300 ]; then
+						logger -t econet-guard "UYARI: $radio uzerinde AP+STA aktif ancak AP arayuzu dusmus/bulunamiyor (if=${ap_if:-yok} chan_ok=$chan_ok); STA kopmasin diye wpad restart/wifi up yapilmiyor."
+						last_r0_ap_drop_log="$now"
+					fi
+				else
+					last_r0_ap_drop_log=0
+				fi
+			fi
 		fi
 		eval "$try_var=0"
 		return 0
@@ -265,6 +432,8 @@ while true; do
 		r1_fail=0
 		r0_up_try=0
 		r1_up_try=0
+		bcn_stuck_streak=0
+		bcn_tier1_tried=0
 		continue
 	fi
 	protect_daemons

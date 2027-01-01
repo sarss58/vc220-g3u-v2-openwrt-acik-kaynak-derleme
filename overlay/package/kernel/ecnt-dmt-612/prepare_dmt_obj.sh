@@ -17,6 +17,21 @@ if ! command -v "$OBJCOPY" >/dev/null 2>&1; then
     exit 1
 fi
 
+if [ ! -f "$SRC_KO" ]; then
+    echo "HATA: kaynak tc3162_dmt.ko bulunamadi ($SRC_KO)" >&2
+    exit 1
+fi
+
+EXPECTED_SHA256="da9bf18f6088a0905b20037f01d2cbd8f67169225966bbb9a4358a201d8584d9"
+ACTUAL_SHA256="$(sha256sum "$SRC_KO" | awk '{print $1}')"
+if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ] && [ "${ALLOW_UNVERIFIED_DMT_KO:-0}" != "1" ]; then
+    echo "HATA: tc3162_dmt.ko SHA-256 dogrulamasi basarisiz! Sabit .bss ofsetleri (0x11994, 0x2de54) farkli binaryde kernel Oops/panic olusturur." >&2
+    echo "  Beklenen : $EXPECTED_SHA256" >&2
+    echo "  Bulunan  : $ACTUAL_SHA256" >&2
+    echo "  Gecersiz kilmak icin ALLOW_UNVERIFIED_DMT_KO=1 verilebilir (onerilmez)." >&2
+    exit 1
+fi
+
 TMP_O="${OUT_O}.redef.o"
 TMP2_O="${OUT_O}.stripped.o"
 

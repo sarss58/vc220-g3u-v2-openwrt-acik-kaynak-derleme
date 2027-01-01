@@ -16,7 +16,7 @@ dsl_wan_enabled() {
 				;;
 		esac
 	fi
-	for sec in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)\.\(device\|ifname\)=['\"]\?eth1.*/\1/p"); do
+	for sec in $(uci -q show network | sed -En "s/^network\.([^.=]+)\.(device|ifname)=['\"]?eth1.*/\1/p"); do
 		[ "$(uci -q get "network.$sec.auto")" = "0" ] || return 0
 	done
 	return 1
@@ -32,7 +32,7 @@ start() {
 		if dsl_wan_enabled; then
 			local snr_target snr_off snr_q9
 			snr_q9=""
-			snr_target=$(uci -q get network.dsl.snr_target)
+			snr_target=$(uci -q get network.dsl.snr_target || uci -q get network.@dsl[0].snr_target)
 			if [ -n "$snr_target" ]; then
 				case "$snr_target" in
 					''|*[!0-9]*)
@@ -57,12 +57,15 @@ start() {
 
 			if [ -n "$snr_q9" ]; then
 				echo "vdsl2 set target_snrm $snr_q9" > /proc/ecnt_dsl/cmd
+			else
+				# 32767 (0x7fff) stok binary'nin resmi DSLAM varsayilan sentinelidir
+				echo "vdsl2 set target_snrm 32767" > /proc/ecnt_dsl/cmd
 			fi
 			echo "kick 160" > /proc/ecnt_dsl/cmd
 			echo "multimode" > /proc/ecnt_dsl/cmd
 			# Runtime restart sonrasinda netifd yeniden baslamadigi icin eth1'i yukari al
 			[ -d /sys/class/net/eth1 ] && ip link set eth1 up 2>/dev/null
-			logger -t ecnt_dsl "DMT PHY baslatildi (kick=160, multimode, snr_target=${snr_target:-default}, snr_q9=${snr_q9:-default})"
+			logger -t ecnt_dsl "DMT PHY baslatildi (kick=160, multimode, snr_target=${snr_target:-default}, snr_q9=${snr_q9:-32767})"
 		else
 			echo "kick 0" > /proc/ecnt_dsl/cmd
 			logger -t ecnt_dsl "DSL WAN devre disi, DMT kick durduruldu"

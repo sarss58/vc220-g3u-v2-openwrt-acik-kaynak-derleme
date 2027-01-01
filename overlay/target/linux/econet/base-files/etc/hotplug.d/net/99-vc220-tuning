@@ -1,11 +1,38 @@
 #!/bin/sh
 
-if [ "$ACTION" = add ]; then
-	case "$DEVICENAME" in
-		eth0|eth1)
-			[ -w "/sys/class/net/$DEVICENAME/queues/tx-0/byte_queue_limits/limit_min" ] && \
-				echo 32768 > "/sys/class/net/$DEVICENAME/queues/tx-0/byte_queue_limits/limit_min"
-			[ -x /sbin/tc ] && /sbin/tc qdisc replace dev "$DEVICENAME" root fq_codel 2>/dev/null
+# Apply BQL limit_min per Ethernet interface (eth0=32768, eth1=0 to avoid
+# VDSL2 upload bufferbloat) and only upgrade kernel default qdiscs to
+# fq_codel. Never overwrite SQM/CAKE/pfifo or user-configured qdiscs.
+
+apply_qdisc_if_default() {
+	local dev="$1" root_qdisc
+	[ -x /sbin/tc ] || return 0
+	root_qdisc="$(/sbin/tc qdisc show dev "$dev" root 2>/dev/null | awk 'NR==1 { print $2 }')"
+	case "$root_qdisc" in
+		""|pfifo_fast|mq|noqueue)
+			/sbin/tc qdisc replace dev "$dev" root fq_codel 2>/dev/null || true
 			;;
 	esac
+}
+
+if [ "$ACTION" = add ] || [ "$ACTION" = reload ]; then
+	case "$DEVICENAME" in
+		eth0)
+			limit_val=32768
+			;;
+		eth1)
+			limit_val=0
+			;;
+		*)
+			exit 0
+			;;
+	esac
+	limit_path="/sys/class/net/$DEVICENAME/queues/tx-0/byte_queue_limits/limit_min"
+	if [ -w "$limit_path" ]; then
+		echo "$limit_val" > "$limit_path" 2>/dev/null || true
+	fi
+	if [ "$ACTION" = add ]; then
+		apply_qdisc_if_default "$DEVICENAME"
+	fi
 fi
+exit 0

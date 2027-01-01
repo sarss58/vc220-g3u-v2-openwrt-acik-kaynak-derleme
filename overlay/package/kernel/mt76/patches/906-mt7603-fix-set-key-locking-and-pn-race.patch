@@ -1,0 +1,113 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: mt7603: fix set_key locking, WTBL update order and PN race
+
+1. Serialize mt7603_set_key() with dev->mt76.mutex (matching mt7615) so
+   WTBL key updates cannot race with concurrent key ops or watchdog reset.
+2. On DISABLE_KEY, only clear hardware WTBL and wcid key state when
+   idx == wcid->hw_key_idx so removing the old GTK after a rekey does not
+   wipe the newly installed GTK from WTBL3. Protect hw_key_idx and
+   mt76_wcid_key_setup() with dev->mt76.rx_lock.
+3. On SET_KEY, program WTBL3/WTBL1 first via mt7603_wtbl_set_key() and
+   only update hw_key_idx and RX PN tracking under rx_lock on success.
+4. In mt7603_wtbl_set_key(), clear MT_WTBL1_W0_RX_KEY_VALID before
+   modifying WTBL3 key material, then restore KEY_TYPE/KEY_IDX and
+   RX_KEY_VALID only after WTBL3 is written (or zero WTBL3 and set
+   KEY_TYPE to MT_CIPHER_NONE when key is NULL).
+
+--- a/mt7603/main.c
++++ b/mt7603/main.c
+@@ -485,6 +485,7 @@
+ 				  &mvif->sta;
+ 	struct mt76_wcid *wcid = &msta->wcid;
+ 	int idx = key->keyidx;
++	int ret = 0;
+ 
+ 	/* fall back to sw encryption for unsupported ciphers */
+ 	switch (key->cipher) {
+@@ -506,18 +507,34 @@
+ 	    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
+ 		return -EOPNOTSUPP;
+ 
++	mutex_lock(&dev->mt76.mutex);
++
+ 	if (cmd != SET_KEY) {
+-		if (idx == wcid->hw_key_idx)
++		if (idx == wcid->hw_key_idx) {
++			mt7603_wtbl_set_key(dev, wcid->idx, NULL);
++
++			spin_lock_bh(&dev->mt76.rx_lock);
+ 			wcid->hw_key_idx = -1;
+-
+-		return 0;
+-	}
+-
+-	key->hw_key_idx = wcid->idx;
+-	wcid->hw_key_idx = idx;
+-	mt76_wcid_key_setup(&dev->mt76, wcid, key);
+-
+-	return mt7603_wtbl_set_key(dev, wcid->idx, key);
++			mt76_wcid_key_setup(&dev->mt76, wcid, NULL);
++			spin_unlock_bh(&dev->mt76.rx_lock);
++		}
++
++		goto out;
++	}
++
++	ret = mt7603_wtbl_set_key(dev, wcid->idx, key);
++	if (!ret) {
++		spin_lock_bh(&dev->mt76.rx_lock);
++		key->hw_key_idx = wcid->idx;
++		wcid->hw_key_idx = idx;
++		mt76_wcid_key_setup(&dev->mt76, wcid, key);
++		spin_unlock_bh(&dev->mt76.rx_lock);
++	}
++
++out:
++	mutex_unlock(&dev->mt76.mutex);
++
++	return ret;
+ }
+ 
+ static int
+--- a/mt7603/mac.c
++++ b/mt7603/mac.c
+@@ -887,6 +887,7 @@
+ 			struct ieee80211_key_conf *key)
+ {
+ 	enum mt76_cipher_type cipher;
++	u32 wtbl1 = mt7603_wtbl1_addr(wcid);
+ 	u32 addr = mt7603_wtbl3_addr(wcid);
+ 	u8 key_data[32];
+ 	int key_len = sizeof(key_data);
+@@ -895,18 +896,25 @@
+ 	if (cipher == MT_CIPHER_NONE && key)
+ 		return -EOPNOTSUPP;
+ 
+-	if (key && (cipher == MT_CIPHER_WEP40 || cipher == MT_CIPHER_WEP104)) {
++	mt76_clear(dev, wtbl1, MT_WTBL1_W0_RX_KEY_VALID);
++
++	if (!key) {
++		mt76_wr_copy(dev, addr, key_data, key_len);
++		mt76_rmw_field(dev, wtbl1 + 2 * 4, MT_WTBL1_W2_KEY_TYPE,
++			       MT_CIPHER_NONE);
++		return 0;
++	}
++
++	if (cipher == MT_CIPHER_WEP40 || cipher == MT_CIPHER_WEP104) {
+ 		addr += key->keyidx * 16;
+ 		key_len = 16;
+ 	}
+ 
+ 	mt76_wr_copy(dev, addr, key_data, key_len);
+ 
+-	addr = mt7603_wtbl1_addr(wcid);
+-	mt76_rmw_field(dev, addr + 2 * 4, MT_WTBL1_W2_KEY_TYPE, cipher);
+-	if (key)
+-		mt76_rmw_field(dev, addr, MT_WTBL1_W0_KEY_IDX, key->keyidx);
+-	mt76_rmw_field(dev, addr, MT_WTBL1_W0_RX_KEY_VALID, !!key);
++	mt76_rmw_field(dev, wtbl1 + 2 * 4, MT_WTBL1_W2_KEY_TYPE, cipher);
++	mt76_rmw_field(dev, wtbl1, MT_WTBL1_W0_KEY_IDX, key->keyidx);
++	mt76_set(dev, wtbl1, MT_WTBL1_W0_RX_KEY_VALID);
+ 
+ 	return 0;
+ }

@@ -22,6 +22,20 @@ ssid_byte_len() {
 	printf '%s' "$1" | wc -c | awk '{print $1}'
 }
 
+is_valid_wpa_key() {
+	local k="$1"
+	local len="${#k}"
+	[ "$len" -ge 8 ] || return 1
+	if [ "$len" -gt 63 ]; then
+		[ "$len" -eq 64 ] || return 1
+		case "$k" in
+			*[!0-9a-fA-F]*) return 1 ;;
+			*) return 0 ;;
+		esac
+	fi
+	return 0
+}
+
 is_wwan_up() {
 	[ "$(ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)" = "true" ]
 }
@@ -189,14 +203,17 @@ restore_orig_ip6assign() {
 }
 
 cleanup_repeater_sections() {
-	local lan_z="$1" wan_z="$2" hid_up
+	local lan_z="$1" wan_z="$2" hid_up prev_dis_r0 prev_dis_r1
 	rm -f "$RECOVER_FLAG" "$BOUNCE_FLAG" "$MODE_RECOVER_FLAG" "$MODE_BOUNCE_FLAG"
 
 	uci -q delete network.wwan || true
+	uci -q delete network.wwan2 || true
 	uci -q delete network.stabridge || true
 	fw_zone_del_net "$lan_z" wwan
+	fw_zone_del_net "$lan_z" wwan2
 	fw_zone_del_net "$lan_z" stabridge
 	fw_zone_del_net "$wan_z" wwan
+	fw_zone_del_net "$wan_z" wwan2
 	fw_zone_del_net "$wan_z" stabridge
 
 	uci -q delete wireless.econet_rep_sta || true
@@ -204,9 +221,15 @@ cleanup_repeater_sections() {
 	uci -q delete wireless.econet_rep_ap2 || true
 
 	if [ "$(uci -q get econet_mode.device._rep_hid_defaults)" = "1" ]; then
-		[ -n "$(uci -q get wireless.default_radio0)" ] && uci set wireless.default_radio0.disabled='0'
-		[ -n "$(uci -q get wireless.default_radio1)" ] && uci set wireless.default_radio1.disabled='0'
+		prev_dis_r0=$(uci -q get econet_mode.device._rep_prev_dis_radio0)
+		prev_dis_r1=$(uci -q get econet_mode.device._rep_prev_dis_radio1)
+		[ -n "$prev_dis_r0" ] || prev_dis_r0='0'
+		[ -n "$prev_dis_r1" ] || prev_dis_r1='0'
+		[ -n "$(uci -q get wireless.default_radio0)" ] && uci set "wireless.default_radio0.disabled=$prev_dis_r0"
+		[ -n "$(uci -q get wireless.default_radio1)" ] && uci set "wireless.default_radio1.disabled=$prev_dis_r1"
 		uci -q delete econet_mode.device._rep_hid_defaults || true
+		uci -q delete econet_mode.device._rep_prev_dis_radio0 || true
+		uci -q delete econet_mode.device._rep_prev_dis_radio1 || true
 	fi
 
 	hid_up=$(uci -q get econet_mode.device._rep_hid_uplink_default)
@@ -383,11 +406,15 @@ elif [ "$mode" = "repeater" ]; then
 		uci set "wireless.${rep_uplink_radio}.channel=auto"
 	fi
 	[ -n "$(uci -q get wireless.radio1)" ] && uci set wireless.radio1.acs_exclude_dfs='1'
+	if [ "$rep_uplink_radio" = "radio0" ] && [ "$(uci -q get wireless.radio0.htmode)" = "HT40" ]; then
+		logger -t econet-mode "2.4 GHz STA uplink icin wireless.radio0.htmode HT40 -> HT20 dusuruluyor (MT7603E kararliligi)."
+		uci set wireless.radio0.htmode='HT20'
+	fi
 	[ -n "$(uci -q get wireless.${rep_ap_radio})" ] && uci set "wireless.${rep_ap_radio}.disabled=0"
 
 	if [ -n "$rep_ssid" ]; then
-		if [ "$rep_enc" != "none" ] && [ "${#rep_key}" -lt 8 ]; then
-			logger -t econet-mode "UYARI: rep_key 8 karakterden kisa; econet_rep_sta olusturulmadi."
+		if [ "$rep_enc" != "none" ] && ! is_valid_wpa_key "$rep_key"; then
+			logger -t econet-mode "UYARI: rep_key gecersiz (8-63 karakter veya tam 64 hex olmali); econet_rep_sta olusturulmadi."
 		else
 			uci set wireless.econet_rep_sta='wifi-iface'
 			uci set "wireless.econet_rep_sta.device=$rep_uplink_radio"
@@ -405,11 +432,17 @@ elif [ "$mode" = "repeater" ]; then
 	fi
 
 	if [ -n "$rep_ap_ssid" ]; then
-		if [ "$rep_ap_enc" != "none" ] && [ "${#rep_ap_key}" -lt 8 ]; then
-			logger -t econet-mode "UYARI: rep_ap_key 8 karakterden kisa; ozel AP olusturulmadi."
+		if [ "$rep_ap_enc" != "none" ] && ! is_valid_wpa_key "$rep_ap_key"; then
+			logger -t econet-mode "UYARI: rep_ap_key gecersiz (8-63 karakter veya tam 64 hex olmali); ozel AP olusturulmadi."
 		elif [ "$(ssid_byte_len "$rep_ap_ssid")" -gt 32 ]; then
 			logger -t econet-mode "UYARI: rep_ap_ssid 32 bayti asiyor; ozel AP olusturulmadi."
 		else
+			prev_dis_r0=$(uci -q get wireless.default_radio0.disabled)
+			prev_dis_r1=$(uci -q get wireless.default_radio1.disabled)
+			[ -n "$prev_dis_r0" ] || prev_dis_r0='0'
+			[ -n "$prev_dis_r1" ] || prev_dis_r1='0'
+			uci set "econet_mode.device._rep_prev_dis_radio0=$prev_dis_r0"
+			uci set "econet_mode.device._rep_prev_dis_radio1=$prev_dis_r1"
 			[ -n "$(uci -q get wireless.default_radio0)" ] && uci set wireless.default_radio0.disabled='1'
 			[ -n "$(uci -q get wireless.default_radio1)" ] && uci set wireless.default_radio1.disabled='1'
 			uci set econet_mode.device._rep_hid_defaults='1'
@@ -457,7 +490,7 @@ else
 	uci add_list "network.lan.ipaddr=$dsl_ip"
 	uci -q delete network.lan.gateway || true
 	uci -q delete network.lan.dns || true
-	[ "$(uci -q get network.wan.proto)" = "pppoe" ] || uci set network.wan.proto='pppoe'
+	[ -n "$(uci -q get network.wan.proto)" ] || uci set network.wan.proto='pppoe'
 	uci set network.wan.auto='1'
 	uci set network.wan6.auto='1'
 
@@ -478,6 +511,11 @@ uci commit econet_mode
 
 apply_services() {
 	/etc/init.d/network reload >/dev/null 2>&1 || true
+	if [ "$mode" = "dsl" ]; then
+		[ -x /etc/init.d/ecnt_dsl ] && /etc/init.d/ecnt_dsl restart >/dev/null 2>&1 || true
+	elif [ "$mode" = "ap" ] || [ "$mode" = "repeater" ]; then
+		[ -x /etc/init.d/ecnt_dsl ] && /etc/init.d/ecnt_dsl stop >/dev/null 2>&1 || true
+	fi
 	/etc/init.d/firewall reload >/dev/null 2>&1 || true
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
 	/etc/init.d/odhcpd reload >/dev/null 2>&1 || true

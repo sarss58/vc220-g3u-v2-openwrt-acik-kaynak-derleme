@@ -1,0 +1,78 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: initialize WCID before publication and serialize mt7615 station polling
+
+SPDX-License-Identifier: BSD-3-Clause-Clear
+
+Publishing the WCID before mt76_wcid_init() lets a concurrent RX or TX status
+handler add its poll node just before INIT_LIST_HEAD() overwrites the links.
+The next poll can then loop on a self-linked node.
+
+The spliced airtime list still shares nodes with station teardown. Hold
+sta_poll_lock across the empty test, lookup and deletion. Skip unpublished
+or replaced stations, and cover all callers with the RCU read section.
+Do not hold the spinlock across MMIO or airtime accounting.
+
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1603,8 +1603,11 @@
+ 	if (published != wcid) {
+ 		WARN_ON_ONCE(published);
+ 		ewma_signal_init(&wcid->rssi);
++		/* RX/TXS may queue this WCID as soon as it becomes visible.
++		 * Reinitializing a linked poll_list would strand the list head.
++		 */
++		mt76_wcid_init(wcid, phy->band_idx);
+ 		rcu_assign_pointer(dev->wcid[wcid->idx], wcid);
+-		mt76_wcid_init(wcid, phy->band_idx);
+ 	} else {
+ 		wcid->phy_idx = phy->band_idx;
+ 	}
+--- a/mt7615/mac.c
++++ b/mt7615/mac.c
+@@ -903,14 +903,25 @@
+ 	list_splice_init(&dev->mt76.sta_poll_list, &sta_poll_list);
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
+-	while (!list_empty(&sta_poll_list)) {
++	rcu_read_lock();
++	while (true) {
+ 		bool clear = false;
+ 
++		/* Station teardown can unlink an entry even after the splice.
++		 * Claim the node and validate the WCID before releasing the lock.
++		 */
++		spin_lock_bh(&dev->mt76.sta_poll_lock);
++		if (list_empty(&sta_poll_list)) {
++			spin_unlock_bh(&dev->mt76.sta_poll_lock);
++			break;
++		}
+ 		msta = list_first_entry(&sta_poll_list, struct mt7615_sta,
+ 					wcid.poll_list);
+-
+-		spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 		list_del_init(&msta->wcid.poll_list);
++		if (mt76_wcid_ptr(dev, msta->wcid.idx) != &msta->wcid) {
++			spin_unlock_bh(&dev->mt76.sta_poll_lock);
++			continue;
++		}
+ 		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
+ 		addr = mt7615_mac_wtbl_addr(dev, msta->wcid.idx) + 19 * 4;
+@@ -951,6 +962,7 @@
+ 						       rx_cur);
+ 		}
+ 	}
++	rcu_read_unlock();
+ }
+ EXPORT_SYMBOL_GPL(mt7615_mac_sta_poll);
+ 
+@@ -1583,9 +1595,7 @@
+ 			mt7615_mac_tx_free_token(dev, le32_to_cpu(token[i]));
+ 	}
+ 
+-	rcu_read_lock();
+ 	mt7615_mac_sta_poll(dev);
+-	rcu_read_unlock();
+ 
+ 	mt76_worker_schedule(&dev->mt76.tx_worker);
+ }

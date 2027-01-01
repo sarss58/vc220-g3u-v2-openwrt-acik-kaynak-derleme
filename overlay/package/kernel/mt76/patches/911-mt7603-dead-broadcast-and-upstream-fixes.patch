@@ -1,0 +1,546 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: mt7603: backport dead broadcast recovery, upstream fixes and lock REMAP_2
+
+1. Backport upstream a351c3b95d + f528339a24 (dead broadcast recovery):
+   - Add counter_timeout argument to mt7603_watchdog_check().
+   - Append RESET_CAUSE_BCAST_TXS_TIMEOUT after RESET_CAUSE_RESET_FAILED
+     (preserving RESET_CAUSE_RX_PSE_BUSY == 4 for reset_test=5).
+   - Tag beacon/CAB frames with MT7603_PACKET_ID_BCAST (MT_PACKET_ID_MASK)
+     directly instead of allocating a status IDR entry, and clear
+     dev->bcast_check with early return in mt7603_mac_add_txs().
+   - Escalate RESET_CAUSE_BCAST_TXS_TIMEOUT to mt7603_pse_reset() after
+     100 beacon intervals without a broadcast TXS report (saturating counter
+     at 255). Clear bcast_queued/bcast_check on start/stop and reset.
+2. Backport upstream 41b98d773f: requeue wcid in mt76_txq_schedule_pending()
+   when either tx_pending or tx_offchannel is non-empty.
+3. Backport upstream ed62359710: compute RSSI average in mt76_check_sta()
+   from chain signals via mt76_rx_signal().
+4. Backport upstream c50f17ec04: initialize global_sta.wcid before
+   publishing it in mt7603_mac_init().
+5. Serialize PCIE REMAP_2 window accesses with dev->remap_lock
+   (spin_lock_irqsave) using mt7603_remap_{rr,wr,rmw}() helpers in
+   mt7603_led_set_config(), mt7603_pse_client_reset(), mt7603_rx_pse_busy()
+   and high-address bus_ops accessors. All sleeping/polling stays outside
+   the spinlock.
+
+--- a/mt7603/mt7603.h
++++ b/mt7603/mt7603.h
+@@ -31,8 +31,12 @@
+ 
+ #define MT7603_PRE_TBTT_TIME	5000 /* ms */
+ 
+-#define MT7603_WATCHDOG_TIME	100 /* ms */
+-#define MT7603_WATCHDOG_TIMEOUT	10 /* number of checks */
++#define MT7603_WATCHDOG_TIME		100 /* ms */
++#define MT7603_WATCHDOG_TIMEOUT		10 /* number of checks */
++#define MT7603_WATCHDOG_BCAST_TIMEOUT	100 /* number of beacon intervals */
++
++/* mt76_tx_status_skb_add() never returns MT_PACKET_ID_MASK (0x7f) */
++#define MT7603_PACKET_ID_BCAST		MT_PACKET_ID_MASK
+ 
+ #define MT7603_EDCCA_BLOCK_TH	10
+ 
+@@ -96,6 +100,7 @@
+ 	RESET_CAUSE_RX_PSE_BUSY,
+ 	RESET_CAUSE_MCU_HANG,
+ 	RESET_CAUSE_RESET_FAILED,
++	RESET_CAUSE_BCAST_TXS_TIMEOUT,
+ 	__RESET_CAUSE_MAX
+ };
+ 
+@@ -127,6 +132,7 @@
+ 	ktime_t ed_time;
+ 
+ 	spinlock_t ps_lock;
++	spinlock_t remap_lock;
+ 
+ 	u8 mcu_running;
+ 
+@@ -141,8 +147,10 @@
+ 	u8 sensitivity_limit;
+ 
+ 	unsigned long last_beacon_stuck;
++	bool bcast_queued;
+ 
+ 	u8 beacon_check;
++	u8 bcast_check;
+ 	u8 beacon_stuck_cnt;
+ 	u8 tx_hang_check;
+ 	u8 tx_dma_check;
+@@ -180,6 +188,19 @@
+ #define MT_RATE_DRIVER_DATA_OFFSET	4
+ 
+ u32 mt7603_reg_map(struct mt7603_dev *dev, u32 addr);
++u32 mt7603_remap_rr(struct mt7603_dev *dev, u32 addr);
++void mt7603_remap_wr(struct mt7603_dev *dev, u32 addr, u32 val);
++u32 mt7603_remap_rmw(struct mt7603_dev *dev, u32 addr, u32 mask, u32 val);
++
++static inline void mt7603_remap_set(struct mt7603_dev *dev, u32 addr, u32 val)
++{
++	mt7603_remap_rmw(dev, addr, 0, val);
++}
++
++static inline void mt7603_remap_clear(struct mt7603_dev *dev, u32 addr, u32 val)
++{
++	mt7603_remap_rmw(dev, addr, val, 0);
++}
+ 
+ irqreturn_t mt7603_irq_handler(int irq, void *dev_instance);
+ 
+--- a/mt7603/core.c
++++ b/mt7603/core.c
+@@ -65,3 +65,39 @@
+ 
+ 	return MT_PCIE_REMAP_BASE_2 + offset;
+ }
++
++u32 mt7603_remap_rr(struct mt7603_dev *dev, u32 addr)
++{
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(&dev->remap_lock, flags);
++	addr = mt7603_reg_map(dev, addr);
++	val = dev->bus_ops->rr(&dev->mt76, addr);
++	spin_unlock_irqrestore(&dev->remap_lock, flags);
++
++	return val;
++}
++
++void mt7603_remap_wr(struct mt7603_dev *dev, u32 addr, u32 val)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->remap_lock, flags);
++	addr = mt7603_reg_map(dev, addr);
++	dev->bus_ops->wr(&dev->mt76, addr, val);
++	spin_unlock_irqrestore(&dev->remap_lock, flags);
++}
++
++u32 mt7603_remap_rmw(struct mt7603_dev *dev, u32 addr, u32 mask, u32 val)
++{
++	unsigned long flags;
++	u32 ret;
++
++	spin_lock_irqsave(&dev->remap_lock, flags);
++	addr = mt7603_reg_map(dev, addr);
++	ret = dev->bus_ops->rmw(&dev->mt76, addr, mask, val);
++	spin_unlock_irqrestore(&dev->remap_lock, flags);
++
++	return ret;
++}
+--- a/mt7603/init.c
++++ b/mt7603/init.c
+@@ -230,6 +230,7 @@
+ 
+ 	eth_broadcast_addr(bc_addr);
+ 	mt7603_wtbl_init(dev, MT7603_WTBL_RESERVED, -1, bc_addr);
++	mt76_wcid_init(&dev->global_sta.wcid, 0);
+ 	dev->global_sta.wcid.idx = MT7603_WTBL_RESERVED;
+ 	rcu_assign_pointer(dev->mt76.wcid[MT7603_WTBL_RESERVED],
+ 			   &dev->global_sta.wcid);
+@@ -343,23 +344,20 @@
+ {
+ 	struct mt7603_dev *dev = container_of(mphy->dev, struct mt7603_dev,
+ 					      mt76);
+-	u32 val, addr;
++	u32 val;
+ 
+ 	val = FIELD_PREP(MT_LED_STATUS_DURATION, 0xffff) |
+ 	      FIELD_PREP(MT_LED_STATUS_OFF, delay_off) |
+ 	      FIELD_PREP(MT_LED_STATUS_ON, delay_on);
+ 
+-	addr = mt7603_reg_map(dev, MT_LED_STATUS_0(mphy->leds.pin));
+-	mt76_wr(dev, addr, val);
+-	addr = mt7603_reg_map(dev, MT_LED_STATUS_1(mphy->leds.pin));
+-	mt76_wr(dev, addr, val);
++	mt7603_remap_wr(dev, MT_LED_STATUS_0(mphy->leds.pin), val);
++	mt7603_remap_wr(dev, MT_LED_STATUS_1(mphy->leds.pin), val);
+ 
+ 	val = MT_LED_CTRL_REPLAY(mphy->leds.pin) |
+ 	      MT_LED_CTRL_KICK(mphy->leds.pin);
+ 	if (mphy->leds.al)
+ 		val |= MT_LED_CTRL_POLARITY(mphy->leds.pin);
+-	addr = mt7603_reg_map(dev, MT_LED_CTRL);
+-	mt76_wr(dev, addr, val);
++	mt7603_remap_wr(dev, MT_LED_CTRL, val);
+ }
+ 
+ static int mt7603_led_set_blink(struct led_classdev *led_cdev,
+@@ -389,36 +387,36 @@
+ 		mt7603_led_set_config(mphy, 0xff, 0);
+ }
+ 
+-static u32 __mt7603_reg_addr(struct mt7603_dev *dev, u32 addr)
+-{
+-	if (addr < 0x100000)
+-		return addr;
+-
+-	return mt7603_reg_map(dev, addr);
+-}
+-
+ static u32 mt7603_rr(struct mt76_dev *mdev, u32 offset)
+ {
+ 	struct mt7603_dev *dev = container_of(mdev, struct mt7603_dev, mt76);
+-	u32 addr = __mt7603_reg_addr(dev, offset);
+ 
+-	return dev->bus_ops->rr(mdev, addr);
++	if (offset >= 0x100000)
++		return mt7603_remap_rr(dev, offset);
++
++	return dev->bus_ops->rr(mdev, offset);
+ }
+ 
+ static void mt7603_wr(struct mt76_dev *mdev, u32 offset, u32 val)
+ {
+ 	struct mt7603_dev *dev = container_of(mdev, struct mt7603_dev, mt76);
+-	u32 addr = __mt7603_reg_addr(dev, offset);
+ 
+-	dev->bus_ops->wr(mdev, addr, val);
++	if (offset >= 0x100000) {
++		mt7603_remap_wr(dev, offset, val);
++		return;
++	}
++
++	dev->bus_ops->wr(mdev, offset, val);
+ }
+ 
+ static u32 mt7603_rmw(struct mt76_dev *mdev, u32 offset, u32 mask, u32 val)
+ {
+ 	struct mt7603_dev *dev = container_of(mdev, struct mt7603_dev, mt76);
+-	u32 addr = __mt7603_reg_addr(dev, offset);
+ 
+-	return dev->bus_ops->rmw(mdev, addr, mask, val);
++	if (offset >= 0x100000)
++		return mt7603_remap_rmw(dev, offset, mask, val);
++
++	return dev->bus_ops->rmw(mdev, offset, mask, val);
+ }
+ 
+ static void
+@@ -511,6 +509,7 @@
+ 	dev->mt76.bus = bus_ops;
+ 
+ 	spin_lock_init(&dev->ps_lock);
++	spin_lock_init(&dev->remap_lock);
+ 
+ 	INIT_DELAYED_WORK(&dev->mphy.mac_work, mt7603_mac_work);
+ 	tasklet_setup(&dev->mt76.pre_tbtt_tasklet, mt7603_pre_tbtt_tasklet);
+--- a/mt7603/debugfs.c
++++ b/mt7603/debugfs.c
+@@ -14,6 +14,7 @@
+ 		[RESET_CAUSE_BEACON_STUCK] = "Beacon stuck",
+ 		[RESET_CAUSE_MCU_HANG] = "MCU hang",
+ 		[RESET_CAUSE_RESET_FAILED] = "PSE reset failed",
++		[RESET_CAUSE_BCAST_TXS_TIMEOUT] = "Broadcast TXS timeout",
+ 	};
+ 	int i;
+ 
+@@ -21,7 +22,7 @@
+ 		if (!reset_cause_str[i])
+ 			continue;
+ 
+-		seq_printf(s, "%20s: %u\n", reset_cause_str[i],
++		seq_printf(s, "%23s: %u\n", reset_cause_str[i],
+ 			   dev->reset_cause[i]);
+ 	}
+ 
+--- a/mt7603/beacon.c
++++ b/mt7603/beacon.c
+@@ -72,6 +72,7 @@
+ 	mt76_tx_queue_skb(dev, dev->mphy.q_tx[MT_TXQ_BEACON],
+ 			  MT_TXQ_BEACON, skb, &mvif->sta.wcid, NULL);
+ 	skb = NULL;
++	dev->bcast_queued = true;
+ 
+ out:
+ 	spin_unlock_bh(&dev->ps_lock);
+@@ -131,6 +132,7 @@
+ 		dev->beacon_check = 0;
+ 	mt7603_mac_stuck_beacon_recovery(dev);
+ 
++	dev->bcast_queued = false;
+ 	q = dev->mphy.q_tx[MT_TXQ_BEACON];
+ 	spin_lock(&q->lock);
+ 	ieee80211_iterate_active_interfaces_atomic(mt76_hw(dev),
+@@ -141,7 +143,7 @@
+ 
+ 	mt76_csa_check(mdev);
+ 	if (mdev->csa_complete)
+-		return;
++		goto out;
+ 
+ 	q = dev->mphy.q_tx[MT_TXQ_CAB];
+ 	do {
+@@ -153,7 +155,7 @@
+ 		 skb_queue_len(&data.q) < 8);
+ 
+ 	if (skb_queue_empty(&data.q))
+-		return;
++		goto out;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(data.tail); i++) {
+ 		if (!data.tail[i])
+@@ -169,6 +171,7 @@
+ 		struct mt7603_vif *mvif = (struct mt7603_vif *)vif->drv_priv;
+ 
+ 		mt76_tx_queue_skb(dev, q, MT_TXQ_CAB, skb, &mvif->sta.wcid, NULL);
++		dev->bcast_queued = true;
+ 	}
+ 	mt76_queue_kick(dev, q);
+ 	spin_unlock(&q->lock);
+@@ -181,6 +184,9 @@
+ 		MT_WF_ARB_CAB_START_BSSn(0) |
+ 		(MT_WF_ARB_CAB_START_BSS0n(1) *
+ 		 ((1 << (MT7603_MAX_INTERFACES - 1)) - 1)));
++out:
++	if (dev->bcast_queued && dev->bcast_check < 255)
++		dev->bcast_check++;
+ }
+ 
+ void mt7603_beacon_set_timer(struct mt7603_dev *dev, int idx, int intval)
+--- a/mt7603/main.c
++++ b/mt7603/main.c
+@@ -12,7 +12,9 @@
+ mt7603_reset_watchdog_counters(struct mt7603_dev *dev)
+ {
+ 	dev->last_beacon_stuck = 0;
++	dev->bcast_queued = false;
+ 	dev->beacon_check = 0;
++	dev->bcast_check = 0;
+ 	dev->beacon_stuck_cnt = 0;
+ 	dev->tx_hang_check = 0;
+ 	dev->tx_dma_check = 0;
+--- a/mt7603/mac.c
++++ b/mt7603/mac.c
+@@ -1074,7 +1074,10 @@
+ 		mt76_tx_check_agg_ssn(sta, tx_info->skb);
+ 	}
+ 
+-	pid = mt76_tx_status_skb_add(mdev, wcid, tx_info->skb);
++	if (qid >= MT_TXQ_BEACON)
++		pid = MT7603_PACKET_ID_BCAST;
++	else
++		pid = mt76_tx_status_skb_add(mdev, wcid, tx_info->skb);
+ 
+ 	if (info->flags & IEEE80211_TX_CTL_RATE_CTRL_PROBE) {
+ 		spin_lock_bh(&dev->mt76.lock);
+@@ -1268,6 +1271,11 @@
+ 	pid = le32_get_bits(txs_data[4], MT_TXS4_PID);
+ 	wcidx = le32_get_bits(txs_data[3], MT_TXS3_WCID);
+ 
++	if (pid == MT7603_PACKET_ID_BCAST) {
++		dev->bcast_check = 0;
++		return;
++	}
++
+ 	if (pid == MT_PACKET_ID_NO_ACK)
+ 		return;
+ 
+@@ -1329,6 +1337,9 @@
+ 	/* Reset PSE */
+ 	mt76_set(dev, MT_MCU_DEBUG_RESET, MT_MCU_DEBUG_RESET_PSE);
+ 
++	/* Reset broadcast TXS loss trigger */
++	dev->bcast_check = 0;
++
+ 	if (!mt76_poll_msec(dev, MT_MCU_DEBUG_RESET,
+ 			    MT_MCU_DEBUG_RESET_PSE_S,
+ 			    MT_MCU_DEBUG_RESET_PSE_S, 500)) {
+@@ -1376,37 +1387,49 @@
+ 	mt76_clear(dev, MT_WF_ARB_RQCR, MT_WF_ARB_RQCR_RX_START);
+ }
+ 
+-void mt7603_pse_client_reset(struct mt7603_dev *dev)
++static bool mt7603_remap_poll_msec(struct mt7603_dev *dev, u32 phys_addr,
++				   u32 mask, u32 val, int timeout)
+ {
+-	u32 addr;
++	unsigned long end = jiffies + msecs_to_jiffies(timeout);
++
++	do {
++		if ((mt7603_remap_rr(dev, phys_addr) & mask) == val)
++			return true;
+ 
+-	addr = mt7603_reg_map(dev, MT_CLIENT_BASE_PHYS_ADDR +
+-				   MT_CLIENT_RESET_TX);
++		usleep_range(1000, 2000);
++	} while (time_before_eq(jiffies, end));
++
++	return (mt7603_remap_rr(dev, phys_addr) & mask) == val;
++}
++
++void mt7603_pse_client_reset(struct mt7603_dev *dev)
++{
++	u32 phys_addr = MT_CLIENT_BASE_PHYS_ADDR + MT_CLIENT_RESET_TX;
+ 
+ 	/* Clear previous reset state */
+-	mt76_clear(dev, addr,
+-		   MT_CLIENT_RESET_TX_R_E_1 |
+-		   MT_CLIENT_RESET_TX_R_E_2 |
+-		   MT_CLIENT_RESET_TX_R_E_1_S |
+-		   MT_CLIENT_RESET_TX_R_E_2_S);
++	mt7603_remap_clear(dev, phys_addr,
++			   MT_CLIENT_RESET_TX_R_E_1 |
++			   MT_CLIENT_RESET_TX_R_E_2 |
++			   MT_CLIENT_RESET_TX_R_E_1_S |
++			   MT_CLIENT_RESET_TX_R_E_2_S);
+ 
+ 	/* Start PSE client TX abort */
+ 	mt76_set(dev, MT_WPDMA_GLO_CFG, MT_WPDMA_GLO_CFG_FORCE_TX_EOF);
+-	mt76_set(dev, addr, MT_CLIENT_RESET_TX_R_E_1);
+-	mt76_poll_msec(dev, addr, MT_CLIENT_RESET_TX_R_E_1_S,
+-		       MT_CLIENT_RESET_TX_R_E_1_S, 500);
++	mt7603_remap_set(dev, phys_addr, MT_CLIENT_RESET_TX_R_E_1);
++	mt7603_remap_poll_msec(dev, phys_addr, MT_CLIENT_RESET_TX_R_E_1_S,
++			      MT_CLIENT_RESET_TX_R_E_1_S, 500);
+ 
+-	mt76_set(dev, addr, MT_CLIENT_RESET_TX_R_E_2);
++	mt7603_remap_set(dev, phys_addr, MT_CLIENT_RESET_TX_R_E_2);
+ 	mt76_set(dev, MT_WPDMA_GLO_CFG, MT_WPDMA_GLO_CFG_SW_RESET);
+ 
+ 	/* Wait for PSE client to clear TX FIFO */
+-	mt76_poll_msec(dev, addr, MT_CLIENT_RESET_TX_R_E_2_S,
+-		       MT_CLIENT_RESET_TX_R_E_2_S, 500);
++	mt7603_remap_poll_msec(dev, phys_addr, MT_CLIENT_RESET_TX_R_E_2_S,
++			      MT_CLIENT_RESET_TX_R_E_2_S, 500);
+ 
+ 	/* Clear PSE client TX abort state */
+-	mt76_clear(dev, addr,
+-		   MT_CLIENT_RESET_TX_R_E_1 |
+-		   MT_CLIENT_RESET_TX_R_E_2);
++	mt7603_remap_clear(dev, phys_addr,
++			   MT_CLIENT_RESET_TX_R_E_1 |
++			   MT_CLIENT_RESET_TX_R_E_2);
+ }
+ 
+ static void mt7603_dma_sched_reset(struct mt7603_dev *dev)
+@@ -1460,6 +1483,7 @@
+ 	if (dev->failed_pse_reset_attempts ||
+ 	    dev->cur_reset_cause == RESET_CAUSE_RX_PSE_BUSY ||
+ 	    dev->cur_reset_cause == RESET_CAUSE_MCU_HANG ||
++	    dev->cur_reset_cause == RESET_CAUSE_BCAST_TXS_TIMEOUT ||
+ 	    (dev->cur_reset_cause == RESET_CAUSE_BEACON_STUCK &&
+ 	     (dev->beacon_stuck_cnt >= 2 || tx_dma_busy))) {
+ 		mt7603_pse_reset(dev);
+@@ -1592,14 +1616,17 @@
+ 
+ static bool mt7603_rx_pse_busy(struct mt7603_dev *dev)
+ {
++	unsigned long flags;
+ 	u32 addr, val;
+ 
+ 	if (mt7603_rx_fifo_busy(dev))
+ 		goto out;
+ 
++	spin_lock_irqsave(&dev->remap_lock, flags);
+ 	addr = mt7603_reg_map(dev, MT_CLIENT_BASE_PHYS_ADDR + MT_CLIENT_STATUS);
+-	mt76_wr(dev, addr, 3);
+-	val = mt76_rr(dev, addr) >> 16;
++	dev->bus_ops->wr(&dev->mt76, addr, 3);
++	val = dev->bus_ops->rr(&dev->mt76, addr) >> 16;
++	spin_unlock_irqrestore(&dev->remap_lock, flags);
+ 
+ 	if (!(val & BIT(0)))
+ 		return false;
+@@ -1622,6 +1649,7 @@
+ static bool
+ mt7603_watchdog_check(struct mt7603_dev *dev, u8 *counter,
+ 		      enum mt7603_reset_cause cause,
++		      u8 counter_timeout,
+ 		      bool (*check)(struct mt7603_dev *dev))
+ {
+ 	if (dev->reset_test == cause + 1) {
+@@ -1630,7 +1658,7 @@
+ 	}
+ 
+ 	if (check) {
+-		if (!check(dev) && *counter < MT7603_WATCHDOG_TIMEOUT) {
++		if (!check(dev) && *counter < counter_timeout) {
+ 			*counter = 0;
+ 			return false;
+ 		}
+@@ -1638,7 +1666,7 @@
+ 		(*counter)++;
+ 	}
+ 
+-	if (*counter < MT7603_WATCHDOG_TIMEOUT)
++	if (*counter < counter_timeout)
+ 		return false;
+ trigger:
+ 	dev->cur_reset_cause = cause;
+@@ -1883,21 +1911,31 @@
+ 
+ 	if (mt7603_watchdog_check(dev, &dev->rx_pse_check,
+ 				  RESET_CAUSE_RX_PSE_BUSY,
++				  MT7603_WATCHDOG_TIMEOUT,
+ 				  mt7603_rx_pse_busy) ||
++	    mt7603_watchdog_check(dev, &dev->bcast_check,
++				  RESET_CAUSE_BCAST_TXS_TIMEOUT,
++				  MT7603_WATCHDOG_BCAST_TIMEOUT,
++				  NULL) ||
+ 	    mt7603_watchdog_check(dev, &dev->beacon_check,
+ 				  RESET_CAUSE_BEACON_STUCK,
++				  MT7603_WATCHDOG_TIMEOUT,
+ 				  NULL) ||
+ 	    mt7603_watchdog_check(dev, &dev->tx_hang_check,
+ 				  RESET_CAUSE_TX_HANG,
++				  MT7603_WATCHDOG_TIMEOUT,
+ 				  mt7603_tx_hang) ||
+ 	    mt7603_watchdog_check(dev, &dev->tx_dma_check,
+ 				  RESET_CAUSE_TX_BUSY,
++				  MT7603_WATCHDOG_TIMEOUT,
+ 				  mt7603_tx_dma_busy) ||
+ 	    mt7603_watchdog_check(dev, &dev->rx_dma_check,
+ 				  RESET_CAUSE_RX_BUSY,
++				  MT7603_WATCHDOG_TIMEOUT,
+ 				  mt7603_rx_dma_busy) ||
+ 	    mt7603_watchdog_check(dev, &dev->mcu_hang,
+ 				  RESET_CAUSE_MCU_HANG,
++				  MT7603_WATCHDOG_TIMEOUT,
+ 				  NULL) ||
+ 	    dev->failed_pse_reset_attempts) {
+ 		if (!dev->failed_pse_reset_attempts &&
+@@ -1910,6 +1948,7 @@
+ 		}
+ 
+ 		dev->beacon_check = 0;
++		dev->bcast_check = 0;
+ 		dev->tx_dma_check = 0;
+ 		dev->tx_hang_check = 0;
+ 		dev->rx_dma_check = 0;
+--- a/tx.c
++++ b/tx.c
+@@ -736,8 +736,8 @@
+ 			ret = mt76_txq_schedule_pending_wcid(phy, wcid, &wcid->tx_pending);
+ 		spin_lock(&phy->tx_lock);
+ 
+-		if (!skb_queue_empty(&wcid->tx_pending) &&
+-		    !skb_queue_empty(&wcid->tx_offchannel) &&
++		if ((!skb_queue_empty(&wcid->tx_pending) ||
++		     !skb_queue_empty(&wcid->tx_offchannel)) &&
+ 		    list_empty(&wcid->tx_list))
+ 			list_add_tail(&wcid->tx_list, &phy->tx_list);
+ 	}
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1452,6 +1452,7 @@
+ 	struct ieee80211_hw *hw;
+ 	struct mt76_wcid *wcid = status->wcid;
+ 	u8 tidno = status->qos_ctl & IEEE80211_QOS_CTL_TID_MASK;
++	int signal;
+ 	bool ps;
+ 
+ 	hw = mt76_phy_hw(dev, status->phy_idx);
+@@ -1469,8 +1470,9 @@
+ 
+ 	sta = container_of((void *)wcid, struct ieee80211_sta, drv_priv);
+ 
+-	if (status->signal <= 0)
+-		ewma_signal_add(&wcid->rssi, -status->signal);
++	signal = mt76_rx_signal(status->chains, status->chain_signal);
++	if (signal <= 0 && signal > -128)
++		ewma_signal_add(&wcid->rssi, -signal);
+ 
+ 	wcid->inactive_count = 0;
+ 

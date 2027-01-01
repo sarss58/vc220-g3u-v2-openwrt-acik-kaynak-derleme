@@ -1,0 +1,204 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: mt7603: harden watchdog reset locking and PSE recovery
+
+1. Track consecutive failed PSE reset attempts in dev->failed_pse_reset_attempts
+   (upstream 40f70d42c0) so RESET_CAUSE_RESET_FAILED stays cumulative.
+2. Sample MT_WPDMA_GLO_CFG_TX_DMA_BUSY before disabling DMA, poll for DMA idle,
+   and escalate to mt7603_pse_reset() on RESET_CAUSE_MCU_HANG or on
+   RESET_CAUSE_BEACON_STUCK when beacon_stuck_cnt >= 2 or TX DMA is stuck busy.
+3. Run MT_WPDMA_RST_IDX (~0) after PSE client/full reset and before ring
+   cleanup/reset so hardware and software ring indices stay synchronized.
+4. After a PSE reset, clear WF_ARB TX_START_1/CAB_START/BCN_START leftovers
+   and clear pending MT_HW_INT_STATUS(3) before restarting DMA/beacons.
+   Also clear pending MT_HW_INT_STATUS(3) in mt7603_beacon_set_timer().
+5. Move mt7603_beacon_set_timer(dev, -1, beacon_int) inside dev->mt76.mutex
+   and skip beacon timer, NAPI schedule, queue wake and txq schedule while
+   PSE reset retries remain pending.
+6. Set dev->mcu_hang on mt7603_mcu_set_channel() failure so the watchdog
+   recovers the MAC instead of leaving TX/RX disabled.
+
+--- a/mt7603/mt7603.h
++++ b/mt7603/mt7603.h
+@@ -157,6 +157,7 @@
+ 
+ 	u32 reset_test;
+ 
++	u8 failed_pse_reset_attempts;
+ 	unsigned int reset_cause[__RESET_CAUSE_MAX];
+ };
+ 
+--- a/mt7603/mac.c
++++ b/mt7603/mac.c
+@@ -1323,7 +1323,7 @@
+ static void mt7603_pse_reset(struct mt7603_dev *dev)
+ {
+ 	/* Clear previous reset result */
+-	if (!dev->reset_cause[RESET_CAUSE_RESET_FAILED])
++	if (!dev->failed_pse_reset_attempts)
+ 		mt76_clear(dev, MT_MCU_DEBUG_RESET, MT_MCU_DEBUG_RESET_PSE_S);
+ 
+ 	/* Reset PSE */
+@@ -1332,15 +1332,16 @@
+ 	if (!mt76_poll_msec(dev, MT_MCU_DEBUG_RESET,
+ 			    MT_MCU_DEBUG_RESET_PSE_S,
+ 			    MT_MCU_DEBUG_RESET_PSE_S, 500)) {
++		dev->failed_pse_reset_attempts++;
+ 		dev->reset_cause[RESET_CAUSE_RESET_FAILED]++;
+ 		mt76_clear(dev, MT_MCU_DEBUG_RESET, MT_MCU_DEBUG_RESET_PSE);
+ 	} else {
+-		dev->reset_cause[RESET_CAUSE_RESET_FAILED] = 0;
++		dev->failed_pse_reset_attempts = 0;
+ 		mt76_clear(dev, MT_MCU_DEBUG_RESET, MT_MCU_DEBUG_RESET_QUEUES);
+ 	}
+ 
+-	if (dev->reset_cause[RESET_CAUSE_RESET_FAILED] >= 3)
+-		dev->reset_cause[RESET_CAUSE_RESET_FAILED] = 0;
++	if (dev->failed_pse_reset_attempts >= 3)
++		dev->failed_pse_reset_attempts = 0;
+ }
+ 
+ void mt7603_mac_dma_start(struct mt7603_dev *dev)
+@@ -1418,6 +1419,9 @@
+ {
+ 	int beacon_int = dev->mt76.beacon_int;
+ 	u32 mask = dev->mt76.mmio.irqmask;
++	bool did_pse_reset = false;
++	bool reset_failed;
++	bool tx_dma_busy;
+ 	int i;
+ 
+ 	ieee80211_stop_queues(dev->mt76.hw);
+@@ -1438,15 +1442,35 @@
+ 
+ 	mt7603_mac_stop(dev);
+ 
++	tx_dma_busy = !!(mt76_rr(dev, MT_WPDMA_GLO_CFG) &
++			  MT_WPDMA_GLO_CFG_TX_DMA_BUSY);
++
+ 	mt76_clear(dev, MT_WPDMA_GLO_CFG,
+ 		   MT_WPDMA_GLO_CFG_RX_DMA_EN | MT_WPDMA_GLO_CFG_TX_DMA_EN |
+ 		   MT_WPDMA_GLO_CFG_TX_WRITEBACK_DONE);
++	mt76_poll_msec(dev, MT_WPDMA_GLO_CFG,
++		       MT_WPDMA_GLO_CFG_TX_DMA_BUSY |
++		       MT_WPDMA_GLO_CFG_RX_DMA_BUSY, 0, 10);
+ 	usleep_range(1000, 2000);
+ 
+ 	mt7603_irq_disable(dev, mask);
+ 
+ 	mt7603_pse_client_reset(dev);
+ 
++	if (dev->failed_pse_reset_attempts ||
++	    dev->cur_reset_cause == RESET_CAUSE_RX_PSE_BUSY ||
++	    dev->cur_reset_cause == RESET_CAUSE_MCU_HANG ||
++	    (dev->cur_reset_cause == RESET_CAUSE_BEACON_STUCK &&
++	     (dev->beacon_stuck_cnt >= 2 || tx_dma_busy))) {
++		mt7603_pse_reset(dev);
++		did_pse_reset = true;
++		if (dev->cur_reset_cause == RESET_CAUSE_BEACON_STUCK &&
++		    !dev->failed_pse_reset_attempts)
++			dev->beacon_stuck_cnt = 0;
++	}
++
++	mt76_wr(dev, MT_WPDMA_RST_IDX, ~0);
++
+ 	mt76_queue_tx_cleanup(dev, dev->mt76.q_mcu[MT_MCUQ_WM], true);
+ 	for (i = 0; i < __MT_TXQ_MAX; i++)
+ 		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[i], true);
+@@ -1459,21 +1483,26 @@
+ 		mt76_queue_rx_reset(dev, i);
+ 	}
+ 
+-	if (dev->reset_cause[RESET_CAUSE_RESET_FAILED] ||
+-	    dev->cur_reset_cause == RESET_CAUSE_RX_PSE_BUSY ||
+-	    (dev->cur_reset_cause == RESET_CAUSE_BEACON_STUCK &&
+-	     dev->beacon_stuck_cnt >= 3)) {
+-		mt7603_pse_reset(dev);
+-		if (dev->cur_reset_cause == RESET_CAUSE_BEACON_STUCK)
+-			dev->beacon_stuck_cnt = 0;
+-	}
++	reset_failed = !!dev->failed_pse_reset_attempts;
++	if (!reset_failed) {
++		if (did_pse_reset) {
++			mt76_wr(dev, MT_WF_ARB_TX_START_1, 0);
++			mt76_wr(dev, MT_WF_ARB_CAB_START, 0);
++			mt76_wr(dev, MT_WF_ARB_BCN_START, 0);
++		}
++		mt76_wr(dev, MT_HW_INT_STATUS(3), ~0);
+ 
+-	if (!dev->reset_cause[RESET_CAUSE_RESET_FAILED]) {
+ 		mt7603_mac_dma_start(dev);
+ 
+ 		mt7603_irq_enable(dev, mask);
+ 
++		mt7603_beacon_set_timer(dev, -1, beacon_int);
++
+ 		clear_bit(MT76_RESET, &dev->mphy.state);
++	} else {
++		dev_warn(dev->mt76.dev,
++			 "PSE reset failed (%u/3), deferring DMA/IRQ restart\n",
++			 dev->failed_pse_reset_attempts);
+ 	}
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+@@ -1481,20 +1510,21 @@
+ 	mt76_worker_enable(&dev->mt76.tx_worker);
+ 
+ 	tasklet_enable(&dev->mt76.pre_tbtt_tasklet);
+-	mt7603_beacon_set_timer(dev, -1, beacon_int);
+ 
+ 	napi_enable(&dev->mt76.tx_napi);
+ 	napi_enable(&dev->mt76.napi[0]);
+ 	napi_enable(&dev->mt76.napi[1]);
+ 
+-	local_bh_disable();
+-	napi_schedule(&dev->mt76.tx_napi);
+-	napi_schedule(&dev->mt76.napi[0]);
+-	napi_schedule(&dev->mt76.napi[1]);
+-	local_bh_enable();
++	if (!reset_failed) {
++		local_bh_disable();
++		napi_schedule(&dev->mt76.tx_napi);
++		napi_schedule(&dev->mt76.napi[0]);
++		napi_schedule(&dev->mt76.napi[1]);
++		local_bh_enable();
+ 
+-	ieee80211_wake_queues(dev->mt76.hw);
+-	mt76_txq_schedule_all(&dev->mphy);
++		ieee80211_wake_queues(dev->mt76.hw);
++		mt76_txq_schedule_all(&dev->mphy);
++	}
+ }
+ 
+ static u32 mt7603_dma_debug(struct mt7603_dev *dev, u8 index)
+@@ -1869,8 +1899,8 @@
+ 	    mt7603_watchdog_check(dev, &dev->mcu_hang,
+ 				  RESET_CAUSE_MCU_HANG,
+ 				  NULL) ||
+-	    dev->reset_cause[RESET_CAUSE_RESET_FAILED]) {
+-		if (!dev->reset_cause[RESET_CAUSE_RESET_FAILED] &&
++	    dev->failed_pse_reset_attempts) {
++		if (!dev->failed_pse_reset_attempts &&
+ 		    dev->cur_reset_cause == RESET_CAUSE_BEACON_STUCK) {
+ 			dev->last_beacon_stuck = jiffies;
+ 			if (dev->beacon_stuck_cnt < 255)
+--- a/mt7603/beacon.c
++++ b/mt7603/beacon.c
+@@ -215,6 +215,7 @@
+ 
+ 	mt76_wr(dev, MT_PRE_TBTT, pre_tbtt);
+ 
++	mt76_wr(dev, MT_HW_INT_STATUS(3), ~0);
+ 	mt76_set(dev, MT_HW_INT_MASK(3),
+ 		 MT_HW_INT3_PRE_TBTT0 | MT_HW_INT3_TBTT0);
+ 
+--- a/mt7603/main.c
++++ b/mt7603/main.c
+@@ -152,6 +152,8 @@
+ 	mt76_rmw_field(dev, MT_AGG_BWCR, MT_AGG_BWCR_BW, bw);
+ 	ret = mt7603_mcu_set_channel(dev);
+ 	if (ret) {
++		if (!dev->mcu_hang)
++			dev->mcu_hang = MT7603_WATCHDOG_TIMEOUT;
+ 		failed = true;
+ 		goto out;
+ 	}

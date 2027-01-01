@@ -1,0 +1,59 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: mt7603: queue mac_work asynchronously on start and clear watchdog state
+
+SPDX-License-Identifier: BSD-3-Clause-Clear
+
+mt7603_start() runs while mac80211 holds wiphy_lock/rtnl_lock, yet it invokes
+mt7603_mac_work() synchronously and neither mt7603_start() nor mt7603_stop()
+clears accumulated watchdog stuck counters. Across wifi reload cycles, stale
+watchdog counters can trigger a full synchronous watchdog reset directly inside
+ndo_open().
+
+Reset all watchdog counters (including last_beacon_stuck) on start/stop and
+schedule mac_work asynchronously via ieee80211_queue_delayed_work().
+
+--- a/mt7603/main.c
++++ b/mt7603/main.c
+@@ -8,16 +8,33 @@
+ #include "mac.h"
+ #include "eeprom.h"
+ 
++static void
++mt7603_reset_watchdog_counters(struct mt7603_dev *dev)
++{
++	dev->last_beacon_stuck = 0;
++	dev->beacon_check = 0;
++	dev->beacon_stuck_cnt = 0;
++	dev->tx_hang_check = 0;
++	dev->tx_dma_check = 0;
++	dev->rx_dma_check = 0;
++	dev->rx_pse_check = 0;
++	dev->mcu_hang = 0;
++	dev->mphy.mac_work_count = 0;
++	memset(dev->tx_dma_idx, 0xff, sizeof(dev->tx_dma_idx));
++}
++
+ static int
+ mt7603_start(struct ieee80211_hw *hw)
+ {
+ 	struct mt7603_dev *dev = hw->priv;
+ 
++	mt7603_reset_watchdog_counters(dev);
+ 	mt7603_mac_reset_counters(dev);
+ 	mt7603_mac_start(dev);
+ 	dev->mphy.survey_time = ktime_get_boottime();
+ 	set_bit(MT76_STATE_RUNNING, &dev->mphy.state);
+-	mt7603_mac_work(&dev->mphy.mac_work.work);
++	ieee80211_queue_delayed_work(hw, &dev->mphy.mac_work,
++				     msecs_to_jiffies(MT7603_WATCHDOG_TIME));
+ 
+ 	return 0;
+ }
+@@ -30,6 +47,7 @@
+ 	clear_bit(MT76_STATE_RUNNING, &dev->mphy.state);
+ 	cancel_delayed_work_sync(&dev->mphy.mac_work);
+ 	mt7603_mac_stop(dev);
++	mt7603_reset_watchdog_counters(dev);
+ }
+ 
+ static int

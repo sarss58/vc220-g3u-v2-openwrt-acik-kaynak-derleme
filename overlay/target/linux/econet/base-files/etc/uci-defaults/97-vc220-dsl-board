@@ -1,5 +1,6 @@
-[ -f /etc/board.json ] || exit 0
-ucode -e '
+#!/bin/sh
+if [ -f /etc/board.json ]; then
+	ucode -e '
 import { readfile, writefile } from "fs";
 let raw = readfile("/etc/board.json");
 if (!raw) exit(0);
@@ -16,4 +17,11 @@ if (b && !b.dsl) {
 	writefile("/etc/board.json", sprintf("%.2J\n", b));
 }
 '
+fi
+
+if [ -f /etc/config/network ] && [ -z "$(uci -q get network.dsl)" ]; then
+	uci -q set network.dsl=dsl
+	uci -q commit network
+fi
+
 exit 0
