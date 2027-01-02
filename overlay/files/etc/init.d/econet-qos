@@ -11,7 +11,7 @@ service_triggers() {
 
 find_manual_static_ip() {
 	local mac="$1"
-	for s in $(uci -q show dhcp | awk -F. '/=host$/ && $2!="econet_vip" {gsub(/=host$/,"",$2); print $2}'); do
+	for s in $(uci -q show dhcp | awk -F. '/=host$/ {gsub(/=host$/,"",$2); if ($2!="econet_vip") print $2}'); do
 		local smac
 		smac=$(uci -q get "dhcp.${s}.mac" | tr 'A-Z' 'a-z')
 		if echo "$smac" | grep -qw "$mac"; then
@@ -228,12 +228,20 @@ apply_qos() {
 			if ip link show pppoe-wan >/dev/null 2>&1; then
 				cake_dev="pppoe-wan"
 				tc qdisc replace dev eth1 root pfifo limit 512 2>/dev/null || tc qdisc del dev eth1 root 2>/dev/null || true
-				tc qdisc replace dev pppoe-wan root cake bandwidth "${ul_kbps}kbit" diffserv4 triple-isolate nat nowash ack-filter split-gso rtt 60ms noatm overhead 34 mpu 64 2>/dev/null || \
-					tc qdisc replace dev pppoe-wan root fq_pie limit 1024 flows 1024 target 5ms ecn 2>/dev/null || true
+				if ! tc qdisc replace dev pppoe-wan root cake bandwidth "${ul_kbps}kbit" diffserv4 triple-isolate nat nowash ack-filter split-gso rtt 60ms noatm overhead 34 mpu 64 2>/dev/null; then
+					logger -t econet-qos "UYARI: pppoe-wan cake basarisiz, fq_pie deneniyor"
+					if ! tc qdisc replace dev pppoe-wan root fq_pie limit 1024 flows 1024 target 5ms ecn 2>/dev/null; then
+						logger -t econet-qos "UYARI: pppoe-wan fq_pie de basarisiz"
+					fi
+				fi
 			else
 				cake_dev="eth1"
-				tc qdisc replace dev eth1 root cake bandwidth "${ul_kbps}kbit" diffserv4 triple-isolate nat nowash ack-filter split-gso rtt 60ms noatm overhead 30 mpu 64 2>/dev/null || \
-					tc qdisc replace dev eth1 root fq_pie limit 1024 flows 1024 target 5ms ecn 2>/dev/null || true
+				if ! tc qdisc replace dev eth1 root cake bandwidth "${ul_kbps}kbit" diffserv4 triple-isolate nat nowash ack-filter split-gso rtt 60ms noatm overhead 30 mpu 64 2>/dev/null; then
+					logger -t econet-qos "UYARI: eth1 cake basarisiz, fq_pie deneniyor"
+					if ! tc qdisc replace dev eth1 root fq_pie limit 1024 flows 1024 target 5ms ecn 2>/dev/null; then
+						logger -t econet-qos "UYARI: eth1 fq_pie de basarisiz"
+					fi
+				fi
 			fi
 
 			if [ "$wifi_cap_en" = "1" ]; then

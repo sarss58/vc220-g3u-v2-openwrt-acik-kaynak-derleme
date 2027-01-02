@@ -58,15 +58,15 @@ return view.extend({
 	},
 
 	stripCidr: function(val, fallback) {
-		var s = (val || fallback || '').trim();
-		if (Array.isArray(val) && val.length > 0)
-			s = String(val[0]).trim();
+		var raw = Array.isArray(val) ? (val.length > 0 ? val[0] : '') : val;
+		var s = String((raw != null && raw !== '') ? raw : (fallback || '')).trim();
 		var idx = s.indexOf('/');
 		return (idx > 0) ? s.slice(0, idx) : s;
 	},
 
 	addCidr: function(val, fallback) {
-		var s = (val || fallback || '').trim();
+		var raw = Array.isArray(val) ? (val.length > 0 ? val[0] : '') : val;
+		var s = String((raw != null && raw !== '') ? raw : (fallback || '')).trim();
 		if (!s) return fallback;
 		return (s.indexOf('/') === -1) ? (s + '/24') : s;
 	},
@@ -146,7 +146,7 @@ return view.extend({
 			if (!info || !Array.isArray(info.interfaces)) continue;
 			for (var i = 0; i < info.interfaces.length; i++) {
 				var iface = info.interfaces[i];
-				if (iface.config && iface.config.mode === 'sta' && iface.ifname)
+				if (iface && iface.config && iface.config.mode === 'sta' && iface.ifname)
 					return iface.ifname;
 			}
 		}
@@ -161,16 +161,16 @@ return view.extend({
 			if (wstatus && wstatus[radio] && Array.isArray(wstatus[radio].interfaces)) {
 				var ifaces = wstatus[radio].interfaces;
 				for (i = 0; i < ifaces.length; i++) {
-					if (ifaces[i].ifname && ifaces[i].config && ifaces[i].config.mode === 'sta')
+					if (ifaces[i] && ifaces[i].ifname && ifaces[i].config && ifaces[i].config.mode === 'sta')
 						return ifaces[i].ifname;
 				}
 				for (i = 0; i < ifaces.length; i++) {
-					if (ifaces[i].ifname)
+					if (ifaces[i] && ifaces[i].ifname)
 						return ifaces[i].ifname;
 				}
 			}
 			for (i = 0; i < devs.length; i++) {
-				if (devs[i] && devs[i].indexOf(prefix) === 0)
+				if (typeof devs[i] === 'string' && devs[i].indexOf(prefix) === 0)
 					return devs[i];
 			}
 			return null;
@@ -180,8 +180,14 @@ return view.extend({
 		var d2 = pickForPhy('radio0', 'phy0-');
 		if (d5) chosen.push(d5);
 		if (d2 && d2 !== d5) chosen.push(d2);
-		if (chosen.length === 0 && devs.length > 0)
-			chosen.push(devs[0]);
+		if (chosen.length === 0 && devs.length > 0) {
+			for (var j = 0; j < devs.length; j++) {
+				if (typeof devs[j] === 'string' && devs[j]) {
+					chosen.push(devs[j]);
+					break;
+				}
+			}
+		}
 		return chosen;
 	},
 
@@ -242,22 +248,54 @@ return view.extend({
 			E('a', { 'href': recoveryUrl, 'style': 'font-weight:bold;' }, recoveryUrl)
 		]);
 
-		ui.showModal(titleOverride || 'Kablosuz Köprüye Bağlanılıyor', [ statusEl, linkBox ]);
-
 		var attempts = 0;
 		var maxAttempts = 25;
 		var timer = null;
+		var cdTimer = null;
 		var finished = false;
 
+		var stopPolling = function(hideModal) {
+			finished = true;
+			if (timer !== null) {
+				window.clearTimeout(timer);
+				timer = null;
+			}
+			if (cdTimer !== null) {
+				window.clearInterval(cdTimer);
+				cdTimer = null;
+			}
+			if (hideModal)
+				ui.hideModal();
+		};
+
+		var closeBtn = E('button', {
+			'type': 'button',
+			'class': 'btn',
+			'click': function() { stopPolling(true); }
+		}, 'Kapat / İptal');
+
+		ui.showModal(titleOverride || 'Kablosuz Köprüye Bağlanılıyor', [
+			statusEl,
+			linkBox,
+			E('div', { 'class': 'right', 'style': 'margin-top:14px;display:flex;justify-content:flex-end;' }, [ closeBtn ])
+		]);
+
 		var check = function() {
-			if (finished) return;
+			if (finished || statusEl.isConnected === false) {
+				stopPolling(false);
+				return;
+			}
 			attempts++;
 			L.resolveDefault(self.callWwanStatus(), {}).then(function(wwan) {
-				if (finished) return;
+				if (finished || statusEl.isConnected === false) {
+					stopPolling(false);
+					return;
+				}
 				var ip = (wwan && wwan.up && Array.isArray(wwan['ipv4-address']) && wwan['ipv4-address'].length > 0)
 					? wwan['ipv4-address'][0].address : null;
 				if (ip) {
 					finished = true;
+					timer = null;
 					var newUrl = window.location.protocol + '//' + ip + '/cgi-bin/luci/admin/network/econet_mode';
 					statusEl.className = '';
 					statusEl.innerHTML = '';
@@ -275,10 +313,14 @@ return view.extend({
 					linkBox.appendChild(cdText);
 					linkBox.appendChild(E('p', { 'style': 'margin:4px 0 0 0;font-size:11px;color:#64748b;' },
 						'İsterseniz port yenilemesi bitince yukarıdaki bağlantıya doğrudan tıklayabilirsiniz.'));
-					var cdTimer = window.setInterval(function() {
+					cdTimer = window.setInterval(function() {
+						if (statusEl.isConnected === false) {
+							stopPolling(false);
+							return;
+						}
 						left--;
 						if (left <= 0) {
-							window.clearInterval(cdTimer);
+							stopPolling(false);
 							window.location.href = newUrl;
 						} else {
 							cdText.textContent = 'Bilgisayarınız ana modemden yeni IP alırken ' + left + ' sn içinde otomatik yönlendirileceksiniz...';
@@ -287,7 +329,7 @@ return view.extend({
 					return;
 				}
 				if (attempts >= maxAttempts) {
-					finished = true;
+					stopPolling(false);
 					statusEl.className = '';
 					statusEl.textContent = 'Üst ağa henüz bağlanılamadı veya geçiş penceresi aşıldı. Şifreyi / sinyal gücünü kontrol etmek için kurtarma adresini açın:';
 					linkBox.innerHTML = '';
@@ -467,7 +509,7 @@ return view.extend({
 					}, band.label)
 				]),
 				E('div', { 'style': 'font-size:12px;color:#444;' },
-					'Kanal ' + (net.channel || '-') + '  |  Sinyal: ' + (net.signal || '-') + ' dBm  |  Şifreleme: ' + self.encLabel(encVal) + '  |  Mod: ' + bridgeLabel),
+					'Kanal ' + (net.channel || '-') + '  |  Sinyal: ' + ((typeof net.signal === 'number') ? net.signal : '-') + ' dBm  |  Şifreleme: ' + self.encLabel(encVal) + '  |  Mod: ' + bridgeLabel),
 				E('div', { 'style': 'font-size:11px;color:#666;' }, 'BSSID: ' + (net.bssid || '-'))
 			])
 		];
@@ -537,7 +579,7 @@ return view.extend({
 					E('small', { 'style': 'color:#666;' }, net.bssid || '')
 				]),
 				E('td', { 'class': 'td left' }, 'K' + (net.channel || '-')),
-				E('td', { 'class': 'td left' }, (net.signal || '-') + ' dBm'),
+				E('td', { 'class': 'td left' }, ((typeof net.signal === 'number') ? net.signal : '-') + ' dBm'),
 				E('td', { 'class': 'td left' }, self.encLabel(encVal)),
 				E('td', { 'class': 'td right' }, [
 					E('button', {
@@ -590,7 +632,7 @@ return view.extend({
 			var arr = Array.isArray(allResults[a]) ? allResults[a] : [];
 			for (var i = 0; i < arr.length; i++) {
 				var net = arr[i];
-				if (!net || !net.ssid) continue;
+				if (!net || typeof net.ssid !== 'string' || !net.ssid) continue;
 				var key = (net.bssid || net.ssid) + '|' + (net.channel || '');
 				var sig = (typeof net.signal === 'number') ? net.signal : -100;
 				if (seen[key]) {
@@ -708,6 +750,7 @@ return view.extend({
 		var curLanIp = uci.get('network', 'lan', 'ipaddr') || '-';
 		if (Array.isArray(curLanIp)) curLanIp = curLanIp.join(', ');
 		var curGw = uci.get('network', 'lan', 'gateway') || 'Yok (Ana Modem / Köprü)';
+		if (Array.isArray(curGw)) curGw = curGw.join(', ');
 		var curDns = uci.get('network', 'lan', 'dns') || 'Otomatik / Yerel';
 		if (Array.isArray(curDns)) curDns = curDns.join(', ');
 		var dhcpDisabled = uci.get('dhcp', 'lan', 'ignore') === '1';
@@ -955,6 +998,10 @@ return view.extend({
 										: 'Kayıtlı üst Wi-Fi ağı temizlendi.'), 'info');
 								window.setTimeout(function() { window.location.reload(); }, activeMode === 'repeater' ? 2500 : 300);
 							}
+						})
+						.catch(function(err) {
+							ui.hideModal();
+							ui.addNotification(null, E('p', 'İşlem hatası: ' + (err && err.message ? err.message : err)), 'error');
 						});
 				}
 			}, 'Kayıtlı Ağı Temizle') : ''
@@ -1075,7 +1122,11 @@ return view.extend({
 					if (activeMode !== 'repeater' && !repSsid) {
 						return uci.save()
 							.then(function() { return self.callUciCommit('econet_mode'); })
-							.then(function() { return self.openScanModal(); });
+							.then(function() { return self.openScanModal(); })
+							.catch(function(err) {
+								ui.hideModal();
+								ui.addNotification(null, E('p', 'İşlem hatası: ' + (err && err.message ? err.message : err)), 'error');
+							});
 					}
 					return self.applyModeWithUci('repeater');
 				}

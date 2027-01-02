@@ -9,6 +9,7 @@ RECOVER_FLAG="/tmp/econet_relayd_recover.flag"
 BOUNCE_FLAG="/tmp/econet_relayd_bounce.flag"
 MODE_RECOVER_FLAG="/tmp/econet_mode_recover.flag"
 MODE_BOUNCE_FLAG="/tmp/econet_mode_bounce.flag"
+APPLY_TOKEN_FILE="/var/run/econet-mode-apply.token"
 
 add_cidr_if_missing() {
 	local ip="$1"
@@ -319,7 +320,10 @@ if [ "$mode" = "ap" ]; then
 	uci -q delete network.lan.ipaddr || true
 	uci add_list "network.lan.ipaddr=$ap_ip"
 	uci set "network.lan.gateway=$ap_gw"
-	uci set "network.lan.dns=$ap_dns"
+	uci -q delete network.lan.dns || true
+	for _d in $ap_dns; do
+		[ -n "$_d" ] && uci add_list "network.lan.dns=$_d"
+	done
 	uci set network.wan.auto='0'
 	uci set network.wan6.auto='0'
 
@@ -353,12 +357,16 @@ elif [ "$mode" = "repeater" ]; then
 		# Ilk baglantida tarayici wwan IP'sini okuyabilsin diye gecici LAN IP yalnizca
 		# rep_ssid yeni/farkli iken ve wwan henuz bagli degilken korunur.
 		# wwan baglandiginda (veya zaten bagliysa) LAN IP kesinlikle rep_lan_ip yapilir.
+		rep_sta_valid=1
+		if [ -n "$rep_ssid" ] && [ "$rep_enc" != "none" ] && ! is_valid_wpa_key "$rep_key"; then
+			rep_sta_valid=0
+		fi
 		same_sta=0
-		if [ "$prev_wwan_up" = "1" ] && [ -n "$rep_ssid" ] && \
+		if [ "$prev_wwan_up" = "1" ] && [ -n "$rep_ssid" ] && [ "$rep_sta_valid" = "1" ] && \
 		   [ "$prev_wwan_ssid" = "$rep_ssid" ] && [ "$prev_wwan_radio" = "$rep_uplink_radio" ]; then
 			same_sta=1
 		fi
-		if [ -z "$rep_ssid" ] || [ "$same_sta" = "1" ]; then
+		if [ -z "$rep_ssid" ] || [ "$rep_sta_valid" = "0" ] || [ "$same_sta" = "1" ]; then
 			uci -q delete network.lan.ipaddr || true
 			uci add_list "network.lan.ipaddr=$rep_lan_ip"
 		fi
@@ -509,7 +517,31 @@ uci commit wireless
 uci commit econet_qos
 uci commit econet_mode
 
+apply_token=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$(date +%s)")
+mkdir -p /var/run
+printf '%s\n' "$apply_token" > "$APPLY_TOKEN_FILE"
+
+refresh_apply_vars() {
+	mode=$(uci -q get econet_mode.device.mode)
+	rep_bridge_type=$(uci -q get econet_mode.device.rep_bridge_type)
+	rep_lan_ip=$(uci -q get econet_mode.device.rep_lan_ip)
+	rep_ssid=$(uci -q get econet_mode.device.rep_ssid)
+	rep_key=$(uci -q get econet_mode.device.rep_key)
+	rep_enc=$(uci -q get econet_mode.device.rep_encryption)
+	[ -n "$mode" ] || mode="dsl"
+	[ -n "$rep_bridge_type" ] || rep_bridge_type="router"
+	[ -n "$rep_lan_ip" ] || rep_lan_ip="192.168.2.1/24"
+	[ -n "$rep_enc" ] || rep_enc="psk2"
+	rep_lan_ip=$(add_cidr_if_missing "$rep_lan_ip")
+	if [ "$mode" = "repeater" ] && [ "$rep_bridge_type" = "relay" ]; then
+		need_relayd=1
+	else
+		need_relayd=0
+	fi
+}
+
 apply_services() {
+	refresh_apply_vars
 	/etc/init.d/network reload >/dev/null 2>&1 || true
 	if [ "$mode" = "dsl" ]; then
 		[ -x /etc/init.d/ecnt_dsl ] && /etc/init.d/ecnt_dsl restart >/dev/null 2>&1 || true
@@ -577,7 +609,8 @@ apply_services() {
 			fi
 		else
 			/etc/init.d/relayd stop >/dev/null 2>&1 || true
-			if [ -n "$rep_ssid" ]; then
+			if [ -n "$rep_ssid" ] && [ -n "$(uci -q get wireless.econet_rep_sta)" ] && \
+			   { [ "$rep_enc" = "none" ] || is_valid_wpa_key "$rep_key"; }; then
 				token="$$.$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
 				echo "$token" > "$MODE_RECOVER_FLAG"
 				(
@@ -602,6 +635,12 @@ apply_services() {
 					fi
 					rm -f "$MODE_RECOVER_FLAG"
 				) 8>&- >/dev/null 2>&1 &
+			elif [ "$(uci -q get network.lan.ipaddr)" != "$rep_lan_ip" ]; then
+				uci -q delete network.lan.ipaddr || true
+				uci add_list "network.lan.ipaddr=$rep_lan_ip"
+				uci commit network
+				/etc/init.d/network reload >/dev/null 2>&1 || true
+				/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
 			fi
 		fi
 	else
@@ -634,6 +673,8 @@ if [ "$1" = "async" ]; then
 		mkdir -p /var/lock
 		exec 8>"$LOCK_FILE"
 		acquire_lock 8 20 || exit 1
+		[ -f "$APPLY_TOKEN_FILE" ] || exit 0
+		[ "$(cat "$APPLY_TOKEN_FILE" 2>/dev/null)" = "$apply_token" ] || exit 0
 		apply_services
 	) 8>&- >/dev/null 2>&1 &
 else

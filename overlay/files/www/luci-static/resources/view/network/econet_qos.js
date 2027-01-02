@@ -31,7 +31,7 @@ return view.extend({
 
 	parseState: function(raw) {
 		var res = {};
-		if (!raw) return res;
+		if (typeof raw !== 'string' || !raw) return res;
 		raw.split('\n').forEach(function(line) {
 			var idx = line.indexOf('=');
 			if (idx > 0) {
@@ -43,7 +43,7 @@ return view.extend({
 
 	parseDevices: function(leasesRaw, arpRaw) {
 		var byMac = {};
-		if (leasesRaw) {
+		if (typeof leasesRaw === 'string' && leasesRaw) {
 			leasesRaw.split('\n').forEach(function(line) {
 				var p = line.trim().split(/\s+/);
 				if (p.length >= 4 && p[1].indexOf(':') > 0) {
@@ -54,7 +54,7 @@ return view.extend({
 				}
 			});
 		}
-		if (arpRaw) {
+		if (typeof arpRaw === 'string' && arpRaw) {
 			arpRaw.split('\n').slice(1).forEach(function(line) {
 				var p = line.trim().split(/\s+/);
 				if (p.length >= 6 && p[5] === 'br-lan' && p[2] !== '0x0' && p[3].indexOf(':') > 0) {
@@ -87,16 +87,19 @@ return view.extend({
 		if (wifiCap !== null) uci.set('econet_qos', 'global', 'wifi_cap_en', String(wifiCap));
 		if (w5g !== null) uci.set('econet_qos', 'global', 'wifi_5g_kbps', String(w5g));
 		if (w2g !== null) uci.set('econet_qos', 'global', 'wifi_2g_kbps', String(w2g));
+		self._econetQosApplyingProfile = true;
 		return uci.save()
 			.then(function() { return self.callUciCommit('econet_qos'); })
 			.then(function() { return self.callRcInit('econet-qos', 'reload'); })
 			.then(function() {
+				self._econetQosApplyingProfile = false;
 				window.setTimeout(function() {
 					ui.hideModal();
 					location.reload();
 				}, 1200);
 			})
 			.catch(function(err) {
+				self._econetQosApplyingProfile = false;
 				ui.hideModal();
 				ui.addNotification(null, E('p', 'Hata: ' + (err && err.message ? err.message : err)), 'error');
 			});
@@ -105,9 +108,10 @@ return view.extend({
 	render: function(data) {
 		var st = this.parseState(data[1]);
 		var devices = this.parseDevices(data[2], data[3]);
-		var enabled = uci.get('econet_qos', 'global', 'enabled') || '0';
+		var enabled = String(uci.get('econet_qos', 'global', 'enabled') || '0');
 		var role = uci.get('econet_qos', 'global', 'role') || 'main';
-		var vipMac = (uci.get('econet_qos', 'global', 'vip_mac') || '').toLowerCase();
+		var rawVip = uci.get('econet_qos', 'global', 'vip_mac');
+		var vipMac = String(Array.isArray(rawVip) ? (rawVip[0] || '') : (rawVip || '')).toLowerCase();
 		var isGaming = (enabled === '1');
 
 		var vipText = 'Tanımlı değil (Tüm cihazlar eşit)';
@@ -252,14 +256,32 @@ return view.extend({
 		}
 
 		var self = this;
-		if (!window._econetQosAppliedHook) {
-			window._econetQosAppliedHook = true;
-			document.addEventListener('uci-applied', function() {
-				self.callRcInit('econet-qos', 'reload');
-			});
+		if (self._econetQosAppliedHandler) {
+			document.removeEventListener('uci-applied', self._econetQosAppliedHandler);
+			self._econetQosAppliedHandler = null;
 		}
 
 		return m.render().then(function(formEl) {
+			var onApplied = function(ev) {
+				if (!formEl || !formEl.isConnected) {
+					document.removeEventListener('uci-applied', onApplied);
+					if (self._econetQosAppliedHandler === onApplied)
+						self._econetQosAppliedHandler = null;
+					return;
+				}
+				if (self._econetQosApplyingProfile)
+					return;
+				var detail = ev && ev.detail;
+				if (Array.isArray(detail) && detail.indexOf('econet_qos') === -1)
+					return;
+				if (detail && !Array.isArray(detail) && Array.isArray(detail.configs) && detail.configs.indexOf('econet_qos') === -1)
+					return;
+				Promise.resolve(self.callRcInit('econet-qos', 'reload')).catch(function(err) {
+					ui.addNotification(null, E('p', 'QoS yenileme hatası: ' + (err && err.message ? err.message : err)), 'error');
+				});
+			};
+			self._econetQosAppliedHandler = onApplied;
+			document.addEventListener('uci-applied', onApplied);
 			return E('div', {}, [ quickCard, formEl ]);
 		});
 	}

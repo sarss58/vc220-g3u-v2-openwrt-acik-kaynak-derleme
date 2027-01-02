@@ -13,7 +13,8 @@ const callDSLMetrics = rpc.declare({
 });
 
 function formatSnr(val) {
-	return (val != null) ? '%.1f dB'.format(val) : '-';
+	var n = Number(val);
+	return (val != null && val !== '' && isFinite(n)) ? '%.1f dB'.format(n) : '-';
 }
 
 function getSavedSnrValue() {
@@ -101,7 +102,7 @@ return view.extend({
 				E('code', {}, 'ds_snr_offset'),
 				_(') EcoNet VDSL2 üzerinde hedef SNR olarak uygulanmaz; yukarıdaki alanı kullanın.')
 			];
-			if (curOff && curOff !== '0')
+			if (curOff != null && curOff !== '' && String(curOff) !== '0')
 				children.push(' ' + _('(Şu an tanımlı değer: %s)').format(String(curOff)));
 			return E('output', {}, children);
 		};

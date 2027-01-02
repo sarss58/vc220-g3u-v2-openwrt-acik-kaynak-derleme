@@ -30,7 +30,7 @@ return baseclass.extend({
 
 	parseKV: function(raw, sep) {
 		var out = {};
-		if (!raw) return out;
+		if (typeof raw !== 'string' || !raw) return out;
 		raw.split('\n').forEach(function(line) {
 			var i = line.indexOf(sep);
 			if (i > 0) {

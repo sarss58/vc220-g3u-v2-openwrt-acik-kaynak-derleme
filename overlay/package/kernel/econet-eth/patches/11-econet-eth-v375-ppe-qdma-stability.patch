@@ -1,0 +1,229 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] econet-eth: V3.7.5 PPE throughput stability and QDMA cleanup
+
+SPDX-License-Identifier: GPL-2.0-only
+
+1. Replace global flow_gen invalidation with per-slot EN75_PPE_CHECK_VALID
+   cooldown stamps so unrelated flow add/del/aging events no longer flush
+   the entire foe_check[4096] cooldown table.
+2. Raise default ppe_bind_rate from 3 to 30 pkt/s and extend bound flow
+   aging timers (NON_L4/UDP/TCP=60s, TCP_FIN=5s) to prevent short bursts
+   and idle stalls from churning FOE entries.
+3. Restore default NAPI RX poll weight (64 via netif_napi_add), raise TX
+   done queue interrupt threshold (8 -> 16) and wait_time (200us -> 400us),
+   while leaving tx_int_delay=0 untouched.
+4. Clear TX descriptor info and drain stale TX done_queue entries in
+   en75_qdma_unuse() while DMA and NAPI are disabled.
+
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -27,6 +27,7 @@
+ #define EN75_PPE_HASH_MASK		(EN75_PPE_ENTRIES - 1)
+ #define EN75_PPE_SW_BUCKETS		1024
+ #define EN75_PPE_SW_BUCKET_MASK		(EN75_PPE_SW_BUCKETS - 1)
++#define EN75_PPE_CHECK_VALID		BIT(31)
+ 
+ /* FE zaman damgası register'ı (fe_base = 0x1fb50000) */
+ #define EN75_FE_TIMESTAMP		0x010
+@@ -259,7 +260,6 @@
+ 
+ 	u32 *foe_check;
+ 	u32 active_flows;
+-	u16 flow_gen;
+ 	struct rhashtable flow_table;
+ 	struct hlist_head sw_buckets[EN75_PPE_SW_BUCKETS];
+ 
+--- a/econet_ppe.c
++++ b/econet_ppe.c
+@@ -50,9 +50,9 @@
+ MODULE_PARM_DESC(ppe_lan_qid, "LAN HWF varsayilan QDMA kuyrugu (0..7, varsayilan 1)");
+ 
+ /* Bind esigi (paket/saniye) */
+-static unsigned int ppe_bind_rate = 3;
++static unsigned int ppe_bind_rate = 30;
+ module_param(ppe_bind_rate, uint, 0444);
+-MODULE_PARM_DESC(ppe_bind_rate, "PPE akis baglama esigi (pkt/s, varsayilan 3)");
++MODULE_PARM_DESC(ppe_bind_rate, "PPE akis baglama esigi (pkt/s, varsayilan 30)");
+ 
+ /* Eslesmeyen FOE yuvasini yeniden tarama araligi (~500 ms) */
+ #define EN75_PPE_CHECK_INTERVAL		max_t(int, 1, HZ / 2)
+@@ -252,8 +252,9 @@
+ 
+ 	/* Slot yaslanip baska bir akisa tahsis edildiyse dokunma */
+ 	if (!en75_ppe_slot_owned_locked(ppe, entry->hw_hash, &entry->data, &ib1)) {
++		if (entry->hw_hash < EN75_PPE_ENTRIES)
++			WRITE_ONCE(ppe->foe_check[entry->hw_hash], 0);
+ 		entry->hw_hash = 0xffff;
+-		WRITE_ONCE(ppe->flow_gen, ppe->flow_gen + 1);
+ 		return;
+ 	}
+ 
+@@ -264,22 +265,22 @@
+ 	dma_wmb();
+ 
+ 	en75_ppe_cache_clear_all(ppe);
++	if (entry->hw_hash < EN75_PPE_ENTRIES)
++		WRITE_ONCE(ppe->foe_check[entry->hw_hash], 0);
+ 	entry->hw_hash = 0xffff;
+-	WRITE_ONCE(ppe->flow_gen, ppe->flow_gen + 1);
+-}
+-
+-static inline u32 en75_ppe_pack_check(u16 gen, u16 ts)
+-{
+-	return ((u32)gen << 16) | ts;
+-}
+-
+-static inline bool en75_ppe_check_cooled(struct en75_ppe *ppe,
+-					 u16 ppe_entry, u16 gen)
++}
++
++static inline u32 en75_ppe_pack_check(u16 ts)
++{
++	return EN75_PPE_CHECK_VALID | ts;
++}
++
++static inline bool en75_ppe_check_cooled(struct en75_ppe *ppe, u16 ppe_entry)
+ {
+ 	u32 stamp = READ_ONCE(ppe->foe_check[ppe_entry]);
+ 	s16 diff;
+ 
+-	if ((u16)(stamp >> 16) != gen)
++	if (!(stamp & EN75_PPE_CHECK_VALID))
+ 		return false;
+ 
+ 	diff = (s16)((u16)jiffies - (u16)stamp);
+@@ -294,7 +295,7 @@
+ 	struct en75_foe_entry snap;
+ 	struct en75_flow_entry *entry;
+ 	u32 pkt_type;
+-	u16 bucket, gen;
++	u16 bucket;
+ 	bool matched = false;
+ 
+ 	if (likely(crsn != EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH))
+@@ -310,8 +311,7 @@
+ 		return;
+ 	}
+ 
+-	gen = READ_ONCE(ppe->flow_gen);
+-	if (en75_ppe_check_cooled(ppe, ppe_entry, gen)) {
++	if (en75_ppe_check_cooled(ppe, ppe_entry)) {
+ 		ppe->stats.check_skip++;
+ 		return;
+ 	}
+@@ -323,7 +323,6 @@
+ 		goto unlock;
+ 	}
+ 
+-	gen = ppe->flow_gen;
+ 	hwe = &ppe->foe_table[ppe_entry];
+ 	snap.ib1 = READ_ONCE(hwe->ib1);
+ 	if (FIELD_GET(EN75_FOE_IB1_STATE, snap.ib1) == EN75_FOE_STATE_BIND)
+@@ -338,7 +337,7 @@
+ 		memcpy(&snap.ipv6, &hwe->ipv6, offsetof(struct en75_foe_ipv6, resv));
+ 	} else {
+ 		WRITE_ONCE(ppe->foe_check[ppe_entry],
+-			   en75_ppe_pack_check(gen, (u16)jiffies));
++			   en75_ppe_pack_check((u16)jiffies));
+ 		ppe->stats.bind_miss++;
+ 		goto unlock;
+ 	}
+@@ -359,7 +358,7 @@
+ 
+ 	if (!matched) {
+ 		WRITE_ONCE(ppe->foe_check[ppe_entry],
+-			   en75_ppe_pack_check(gen, (u16)jiffies));
++			   en75_ppe_pack_check((u16)jiffies));
+ 		ppe->stats.bind_miss++;
+ 	}
+ 
+@@ -739,7 +738,6 @@
+ 	spin_lock_bh(&ppe->lock);
+ 	hlist_add_head(&entry->bucket_node, &ppe->sw_buckets[entry->sw_bucket]);
+ 	WRITE_ONCE(ppe->active_flows, ppe->active_flows + 1);
+-	WRITE_ONCE(ppe->flow_gen, ppe->flow_gen + 1);
+ 	ppe->stats.flow_add++;
+ 	spin_unlock_bh(&ppe->lock);
+ 
+@@ -763,7 +761,6 @@
+ 	hlist_del(&entry->bucket_node);
+ 	if (ppe->active_flows)
+ 		WRITE_ONCE(ppe->active_flows, ppe->active_flows - 1);
+-	WRITE_ONCE(ppe->flow_gen, ppe->flow_gen + 1);
+ 	en75_ppe_clear_hw_locked(ppe, entry);
+ 	ppe->stats.flow_del++;
+ 	spin_unlock_bh(&ppe->lock);
+@@ -796,8 +793,9 @@
+ 				entry->lastused = jiffies;
+ 			}
+ 		} else {
++			if (entry->hw_hash < EN75_PPE_ENTRIES)
++				WRITE_ONCE(ppe->foe_check[entry->hw_hash], 0);
+ 			entry->hw_hash = 0xffff;
+-			WRITE_ONCE(ppe->flow_gen, ppe->flow_gen + 1);
+ 		}
+ 	}
+ 	lastused = entry->lastused;
+@@ -1035,8 +1033,8 @@
+ 	ppe_w32(ppe, EN75_PPE_BIND_LMT_1, (1U << 16) | 400U);
+ 	ppe_w32(ppe, EN75_PPE_KA, (1U << 24) | (1U << 16) | 1U);
+ 	ppe_w32(ppe, EN75_PPE_UNB_AGE, (1000U << 16) | 3U);
+-	ppe_w32(ppe, EN75_PPE_BND_AGE_0, (15U << 16) | 15U);
+-	ppe_w32(ppe, EN75_PPE_BND_AGE_1, (5U << 16) | 15U);
++	ppe_w32(ppe, EN75_PPE_BND_AGE_0, (60U << 16) | 60U);
++	ppe_w32(ppe, EN75_PPE_BND_AGE_1, (5U << 16) | 60U);
+ 
+ 	/* 5. EN751221 PPE önbelleğini aç */
+ 	ppe_w32(ppe, EN75_PPE_CAH_CTRL_751221, EN75_PPE_CAH_CTRL_INIT_VAL);
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -712,7 +712,7 @@
+ 
+ 	memset(q->desc, 0, sizeof(*q->desc));
+ 
+-	netif_napi_add_weight(qdma->napi_dev, &q->napi, en75_qdma_rx_napi_poll, 128);
++	netif_napi_add(qdma->napi_dev, &q->napi, en75_qdma_rx_napi_poll);
+ 	hrtimer_setup(&q->kick, en75_rx_kick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+ 	en75_wreg(dma_addr, &q->qchain_regs->rxbase);
+@@ -806,9 +806,9 @@
+ 	en75_wreg(dma_addr, &qdma->regs->done_queue.address);
+ 	struct qregs_doneq_cfg cfg = en75_rreg(&qdma->regs->done_queue.config);
+ 	set_qregs_doneq_cfg_size(&cfg, size);
+-	set_qregs_doneq_cfg_int_threshold(&cfg, 8);
++	set_qregs_doneq_cfg_int_threshold(&cfg, 16);
+ 	en75_wreg(cfg, &qdma->regs->done_queue.config);
+-	en75_wreg(10U, &qdma->regs->done_queue.wait_time); /* 200us donanim zamanlayicisi */
++	en75_wreg(20U, &qdma->regs->done_queue.wait_time); /* 400us donanim zamanlayicisi */
+ 
+ 	return 0;
+ }
+@@ -1552,12 +1552,28 @@
+ 			}
+ 			dev_kfree_skb_any(e->skb);
+ 			memset(e, 0, sizeof(*e));
++			WRITE_ONCE(q->desc[j].info, (struct desc_info){ 0 });
+ 
+ 			e->freelist_next = 0xffff;
+ 			q->entry[q->freelist_tail].freelist_next = j;
+ 			q->freelist_tail = j;
+ 		}
+ 		atomic_set(&q->inflight, 0);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_done); i++) {
++		struct en75_tx_doneq *dq = &qdma->q_tx_done[i];
++		struct qregs_doneq_state st = en75_rreg(&dq->regs->state);
++		int qlen = get_qregs_doneq_state_length(&st);
++
++		while (qlen > 0) {
++			u32 pop = min_t(int, qlen, 0x80);
++
++			en75_rreg(&qdma->regs->done_queue.pop_back);
++			en75_wreg(pop, &qdma->regs->done_queue.pop_back);
++			qlen -= pop;
++		}
++		memset(dq->q, 0xff, dq->size * sizeof(u32));
+ 	}
+ 
+ 	if (qdma->destroying)

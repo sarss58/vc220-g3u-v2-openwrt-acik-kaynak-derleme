@@ -5,7 +5,7 @@
 			"uci": [ "wireless", "econet_mode" ],
 			"ubus": {
 				"uci": [ "get" ],
-				"iwinfo": [ "info", "assoclist", "devices" ],
+				"iwinfo": [ "info", "assoclist" ],
 				"network.wireless": [ "status" ],
 				"luci-rpc": [ "getHostHints" ]
 			}
@@ -14,7 +14,6 @@
 			"uci": [ "wireless" ],
 			"ubus": {
 				"uci": [ "set", "commit", "apply", "confirm" ],
-				"network.wireless": [ "up", "down" ],
 				"rc": [ "init" ]
 			}
 		}

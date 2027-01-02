@@ -1,5 +1,9 @@
 #!/bin/sh
 [ "$ACTION" = "ifup" ] || exit 0
 [ "$INTERFACE" = "wan" ] || exit 0
-[ -f /var/run/econet_qos.state ] || exit 0
-/etc/init.d/econet-qos reload >/dev/null 2>&1 || true
+mkdir -p /var/lock
+(
+	exec 9>/var/lock/econet-qos-hotplug.lock
+	flock -n 9 || exit 0
+	/etc/init.d/econet-qos reload >/dev/null 2>&1 || true
+) &

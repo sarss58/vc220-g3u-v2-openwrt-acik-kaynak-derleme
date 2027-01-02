@@ -77,7 +77,6 @@ for f in \
     "$OWRT_DIR/target/linux/econet/base-files/etc/rc.local" \
     "$OWRT_DIR/target/linux/econet/base-files/etc/uci-defaults/97-vc220-dsl-board" \
     "$OWRT_DIR/target/linux/econet/base-files/etc/uci-defaults/98-vc220-dsa-migrate" \
-    "$OWRT_DIR/target/linux/econet/base-files/etc/uci-defaults/99-vc220-defaults" \
     "$OWRT_DIR/target/linux/econet/base-files/etc/uci-defaults/99-vc220-ppe-fw4" \
     "$OWRT_DIR/target/linux/econet/base-files/lib/upgrade/platform.sh" \
     "$OWRT_DIR/target/linux/econet/base-files/sbin/en75_chboot" \

@@ -93,8 +93,8 @@ return view.extend({
 
 		var rtIfaces = (wstatus && wstatus[radio] && Array.isArray(wstatus[radio].interfaces))
 			? wstatus[radio].interfaces : [];
-		var staRt = rtIfaces.find(function(i) { return i.config && i.config.mode === 'sta'; }) || null;
-		var apRt = rtIfaces.find(function(i) { return i.config && i.config.mode === 'ap'; }) || null;
+		var staRt = rtIfaces.find(function(i) { return i && i.config && i.config.mode === 'sta'; }) || null;
+		var apRt = rtIfaces.find(function(i) { return i && i.config && i.config.mode === 'ap'; }) || null;
 
 		return { staUci: staUci, apUci: apUci, staRt: staRt, apRt: apRt };
 	},
@@ -114,7 +114,7 @@ return view.extend({
 			[ 'US', 'US — ABD' ],
 			[ '00', '00 — Genel (Dünya)' ]
 		];
-		var c = (cur || 'TR').toUpperCase();
+		var c = String(Array.isArray(cur) ? (cur[0] || 'TR') : (cur || 'TR')).toUpperCase();
 		if (!list.some(function(x) { return x[0] === c; }))
 			list.unshift([ c, c ]);
 		return list;
@@ -164,27 +164,33 @@ return view.extend({
 	},
 
 	buildClientTable: function(assoc, hints) {
-		if (!assoc || assoc.length === 0) {
+		if (!Array.isArray(assoc) || assoc.length === 0) {
 			return E('div', { 'style': 'font-size:12px;color:#64748b;padding:8px 10px;background:#f8fafc;border-radius:4px;' },
 				'Şu anda bu ağa bağlı cihaz yok.');
 		}
 		var self = this;
 		var rows = assoc.map(function(st) {
-			var mac = (st.mac || '').toUpperCase();
+			if (!st) return null;
+			var mac = String(st.mac || '').toUpperCase();
 			var hint = hints && hints[mac];
-			var name = (hint && (hint.name || (hint.ipaddrs && hint.ipaddrs[0]))) || '-';
 			var ip = (hint && Array.isArray(hint.ipaddrs) && hint.ipaddrs[0]) ? hint.ipaddrs[0] : '';
+			var name = (hint && (hint.name || ip)) || '-';
+			var sig = (typeof st.signal === 'number') ? st.signal : '-';
 			return E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td left', 'style': 'font-size:12px;' }, [
 					E('strong', {}, name),
 					ip && name !== ip ? E('div', { 'style': 'color:#64748b;font-size:11px;' }, ip) : '',
 					E('div', { 'style': 'color:#94a3b8;font-size:11px;' }, mac)
 				]),
-				E('td', { 'class': 'td left', 'style': 'font-size:12px;' }, (st.signal || '-') + ' dBm'),
+				E('td', { 'class': 'td left', 'style': 'font-size:12px;' }, sig + ' dBm'),
 				E('td', { 'class': 'td left', 'style': 'font-size:12px;' },
 					'↓ ' + self.fmtRate(st.tx) + ' / ↑ ' + self.fmtRate(st.rx))
 			]);
-		});
+		}).filter(Boolean);
+		if (rows.length === 0) {
+			return E('div', { 'style': 'font-size:12px;color:#64748b;padding:8px 10px;background:#f8fafc;border-radius:4px;' },
+				'Şu anda bu ağa bağlı cihaz yok.');
+		}
 		return E('div', { 'style': 'overflow-x:auto;' }, [
 			E('table', { 'class': 'table', 'style': 'margin-bottom:0;' }, [
 				E('tr', { 'class': 'tr table-titles' }, [
@@ -215,7 +221,8 @@ return view.extend({
 			var title = is5g ? '5 GHz Wi-Fi (Yüksek Hız)' : '2.4 GHz Wi-Fi (Geniş Menzil)';
 			var found = self.findRadioIfaces(radio, wstatus);
 			var devDisabled = (uci.get('wireless', radio, 'disabled') === '1');
-			var curCountry = uci.get('wireless', radio, 'country') || 'TR';
+			var rawCountry = uci.get('wireless', radio, 'country');
+			var curCountry = String(Array.isArray(rawCountry) ? (rawCountry[0] || 'TR') : (rawCountry || 'TR'));
 			var curChannel = uci.get('wireless', radio, 'channel') || 'auto';
 			var curHt = uci.get('wireless', radio, 'htmode') || (is5g ? 'VHT80' : 'HT20');
 
@@ -421,49 +428,51 @@ return view.extend({
 			errBox.style.display = 'none';
 			for (var i = 0; i < editors.length; i++) {
 				var ed = editors[i];
-				var ssid = (ed.ssidInput.value || '').trim();
-				var enc = ed.encSelect.value;
-				var key = ed.keyInput.value || '';
-				if (!ssid) {
-					errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi adı boş bırakılamaz.';
-					errBox.style.display = 'block';
-					ed.ssidInput.focus();
-					return;
-				}
-				var ssidBytes = (typeof TextEncoder !== 'undefined')
-					? new TextEncoder().encode(ssid).length
-					: unescape(encodeURIComponent(ssid)).length;
-				if (ssidBytes > 32) {
-					errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi adı en fazla 32 bayt olabilir (Türkçe karakterler 2 bayt yer kaplar; şu an ' + ssidBytes + ' bayt).';
-					errBox.style.display = 'block';
-					ed.ssidInput.focus();
-					return;
-				}
-				if (enc !== 'none') {
-					if (key.length < 8) {
-						errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi şifresi en az 8 karakter olmalıdır.';
+				if (ed.enableChk.checked) {
+					var ssid = (ed.ssidInput.value || '').trim();
+					var enc = ed.encSelect.value;
+					var key = ed.keyInput.value || '';
+					if (!ssid) {
+						errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi adı boş bırakılamaz.';
 						errBox.style.display = 'block';
-						ed.keyInput.focus();
+						ed.ssidInput.focus();
 						return;
 					}
-					if (key.length > 63 && !/^[0-9a-fA-F]{64}$/.test(key)) {
-						errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi şifresi en fazla 63 karakter (veya tam 64 hex karakter) olabilir.';
+					var ssidBytes = (typeof TextEncoder !== 'undefined')
+						? new TextEncoder().encode(ssid).length
+						: unescape(encodeURIComponent(ssid)).length;
+					if (ssidBytes > 32) {
+						errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi adı en fazla 32 bayt olabilir (Türkçe karakterler 2 bayt yer kaplar; şu an ' + ssidBytes + ' bayt).';
 						errBox.style.display = 'block';
-						ed.keyInput.focus();
+						ed.ssidInput.focus();
 						return;
 					}
-				}
-				if (!ed.apSecName && ed.enableChk.checked) {
-					var newSec = uci.add('wireless', 'wifi-iface');
-					if (!newSec) {
-						errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' için Wi-Fi arayüz bölümü bulunamadı ve otomatik oluşturulamadı. Lütfen "Gelişmiş Kablosuz" sayfasından ekleyin.';
-						errBox.style.display = 'block';
-						return;
+					if (enc !== 'none') {
+						if (key.length < 8) {
+							errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi şifresi en az 8 karakter olmalıdır.';
+							errBox.style.display = 'block';
+							ed.keyInput.focus();
+							return;
+						}
+						if (key.length > 63 && !/^[0-9a-fA-F]{64}$/.test(key)) {
+							errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' Wi-Fi şifresi en fazla 63 karakter (veya tam 64 hex karakter) olabilir.';
+							errBox.style.display = 'block';
+							ed.keyInput.focus();
+							return;
+						}
 					}
-					uci.set('wireless', newSec, 'device', ed.radio);
-					uci.set('wireless', newSec, 'network', 'lan');
-					uci.set('wireless', newSec, 'mode', 'ap');
-					ed.apSecName = newSec;
+					if (!ed.apSecName) {
+						var newSec = uci.add('wireless', 'wifi-iface');
+						if (!newSec) {
+							errBox.textContent = (ed.is5g ? '5 GHz' : '2.4 GHz') + ' için Wi-Fi arayüz bölümü bulunamadı ve otomatik oluşturulamadı. Lütfen "Gelişmiş Kablosuz" sayfasından ekleyin.';
+							errBox.style.display = 'block';
+							return;
+						}
+						uci.set('wireless', newSec, 'device', ed.radio);
+						uci.set('wireless', newSec, 'network', 'lan');
+						uci.set('wireless', newSec, 'mode', 'ap');
+						ed.apSecName = newSec;
+					}
 				}
 			}
 

@@ -11,7 +11,7 @@ function progressbar(value) {
 }
 
 function parseProcStat(raw) {
-	if (!raw) return null;
+	if (typeof raw !== 'string' || !raw) return null;
 	var lines = raw.split('\n');
 	for (var i = 0; i < lines.length; i++) {
 		if (lines[i].indexOf('cpu ') === 0) {

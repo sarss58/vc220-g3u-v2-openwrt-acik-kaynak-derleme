@@ -12,7 +12,8 @@
 				"/etc/init.d/ecnt_dsl": [ "exec" ]
 			},
 			"ubus": {
-				"file": [ "exec" ]
+				"file": [ "exec" ],
+				"uci": [ "set", "apply", "confirm" ]
 			},
 			"uci": [ "network" ]
 		}

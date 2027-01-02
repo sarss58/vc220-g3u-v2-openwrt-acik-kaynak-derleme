@@ -49,8 +49,7 @@
 		},
 		"write": {
 			"uci": [
-				"econet_qos",
-				"dhcp"
+				"econet_qos"
 			],
 			"ubus": {
 				"rc": [

@@ -40,6 +40,8 @@ start() {
 						snr_target=""
 						;;
 					*)
+						snr_target=$(printf '%s' "$snr_target" | sed 's/^0*//')
+						[ -n "$snr_target" ] || snr_target=0
 						if [ "$snr_target" -ge 2 ] && [ "$snr_target" -le 30 ]; then
 							snr_q9=$((snr_target * 512))
 						else

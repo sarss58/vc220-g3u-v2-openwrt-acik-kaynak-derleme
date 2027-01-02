@@ -6,9 +6,7 @@
 				"econet_mode",
 				"network",
 				"dhcp",
-				"econet_qos",
-				"wireless",
-				"firewall"
+				"econet_qos"
 			],
 			"ubus": {
 				"uci": [
@@ -16,7 +14,6 @@
 				],
 				"iwinfo": [
 					"devices",
-					"info",
 					"scan"
 				],
 				"network.wireless": [

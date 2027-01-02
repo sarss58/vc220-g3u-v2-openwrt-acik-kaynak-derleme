@@ -120,7 +120,7 @@ check_mt7603_health() {
 	else
 		if [ "$bcn_delta" -ge 1 ]; then
 			if [ "$last_phy0_bcn_log" -eq 0 ] || [ $((now - last_phy0_bcn_log)) -ge 300 ]; then
-				logger -t econet-guard "UYARI: mt7603e (phy0) Beacon stuck sayaci artti (${prev_bcn} -> ${cur_bcn}, delta=${bcn_delta}); surucu kurtarmasi devrede."
+				logger -t econet-guard "bilgi: dusuk frekansli mt7603e (phy0) Beacon stuck kurtarmasi (${prev_bcn} -> ${cur_bcn}, delta=${bcn_delta}, esik alti)."
 				last_phy0_bcn_log="$now"
 			fi
 		fi
@@ -217,6 +217,9 @@ check_mem() {
 	avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)
 	[ -n "$avail" ] || return 0
 	now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+	case "$now" in
+		""|*[!0-9]*) now=0 ;;
+	esac
 	if [ "$avail" -lt 12288 ] && [ $((now - last_cache_drop)) -ge 60 ]; then
 		last_cache_drop="$now"
 		logger -t econet-guard "Dusuk bellek algilandi (${avail} KB), onbellek bosaltiliyor"
