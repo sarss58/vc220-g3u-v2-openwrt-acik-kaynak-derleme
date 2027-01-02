@@ -1,6 +1,6 @@
 {
 	"admin/network/econet_mode": {
-		"title": "Calisma Modu (DSL/AP/Kopru)",
+		"title": "Çalışma Modu (DSL/AP/Köprü)",
 		"order": 57,
 		"action": {
 			"type": "view",

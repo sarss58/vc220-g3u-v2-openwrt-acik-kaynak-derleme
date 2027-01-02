@@ -1,0 +1,30 @@
+#!/bin/sh
+# VC220-G3u v2: Opsiyonel topluluk servislerinin ilk kurulumda pasif ve 118MB RAM dostu baslamasi
+
+if [ -f /etc/config/https-dns-proxy ]; then
+	if [ -z "$(uci -q get https-dns-proxy.config._vc220_init)" ]; then
+		/etc/init.d/https-dns-proxy disable >/dev/null 2>&1 || true
+		uci set https-dns-proxy.config._vc220_init='1'
+		uci commit https-dns-proxy >/dev/null 2>&1 || true
+	fi
+fi
+
+if [ -f /etc/config/adblock-fast ]; then
+	if [ -z "$(uci -q get adblock-fast.config._vc220_init)" ]; then
+		# 118 MB RAM / 1-VPE icin paralel indirme sayisini 8 -> 2 yap ve boot uyarisini onle
+		/etc/init.d/adblock-fast disable >/dev/null 2>&1 || true
+		uci set adblock-fast.config.parallel_downloads='2'
+		uci set adblock-fast.config._vc220_init='1'
+		uci commit adblock-fast >/dev/null 2>&1 || true
+	fi
+fi
+
+if [ -f /etc/config/upnpd ]; then
+	if [ -z "$(uci -q get upnpd.config._vc220_init)" ]; then
+		/etc/init.d/miniupnpd disable >/dev/null 2>&1 || true
+		uci set upnpd.config._vc220_init='1'
+		uci commit upnpd >/dev/null 2>&1 || true
+	fi
+fi
+
+exit 0

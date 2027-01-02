@@ -1,0 +1,123 @@
+{
+	"admin/eklentiler": {
+		"title": "Eklentiler",
+		"order": 60,
+		"action": {
+			"type": "firstchild",
+			"preferred": "overview",
+			"recurse": true
+		}
+	},
+
+	"admin/eklentiler/overview": {
+		"title": "Eklenti Merkezi",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "eklentiler/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-econet-eklentiler" ]
+		}
+	},
+
+	"admin/eklentiler/adblock": {
+		"title": "Reklam Engelleyici (AdBlock)",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "adblock-fast/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-adblock-fast" ],
+			"uci": { "adblock-fast": true }
+		}
+	},
+
+	"admin/eklentiler/doh": {
+		"title": "Şifreli DNS (DoH)",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "https-dns-proxy/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-https-dns-proxy" ]
+		}
+	},
+
+	"admin/eklentiler/wireguard": {
+		"title": "WireGuard VPN",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "eklentiler/wireguard"
+		},
+		"depends": {
+			"acl": [ "luci-app-econet-eklentiler", "luci-proto-wireguard" ]
+		}
+	},
+
+	"admin/eklentiler/ddns": {
+		"title": "Dinamik DNS (DDNS)",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "ddns/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-ddns" ]
+		}
+	},
+
+	"admin/eklentiler/upnp": {
+		"title": "Oyun Port Açma (UPnP)",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "upnp/upnp"
+		},
+		"depends": {
+			"acl": [ "luci-app-upnp" ],
+			"uci": { "upnpd": true }
+		}
+	},
+
+	"admin/eklentiler/wol": {
+		"title": "Uzaktan PC Aç (WoL)",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "wol"
+		},
+		"depends": {
+			"acl": [ "luci-app-wol" ]
+		}
+	},
+
+	"admin/eklentiler/usb": {
+		"title": "USB Disk & Bağlama",
+		"order": 70,
+		"action": {
+			"type": "view",
+			"path": "system/mounts"
+		},
+		"depends": {
+			"acl": [ "luci-mod-system-mounts" ],
+			"fs": { "/sbin/block": "executable" }
+		}
+	},
+
+	"admin/eklentiler/printer": {
+		"title": "USB Yazıcı Sunucusu",
+		"order": 80,
+		"action": {
+			"type": "view",
+			"path": "p910nd"
+		},
+		"depends": {
+			"acl": [ "luci-app-p910nd" ],
+			"uci": { "p910nd": true }
+		}
+	}
+}

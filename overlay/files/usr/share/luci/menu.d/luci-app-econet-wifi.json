@@ -1,6 +1,6 @@
 {
 	"admin/network/econet_wifi": {
-		"title": "Hizli Wi-Fi Ayarlari",
+		"title": "Hızlı Wi-Fi Ayarları",
 		"order": 44,
 		"action": {
 			"type": "view",

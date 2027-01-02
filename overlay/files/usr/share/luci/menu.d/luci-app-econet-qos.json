@@ -1,6 +1,6 @@
 {
 	"admin/network/econet_qos": {
-		"title": "Oyun & Hiz QoS",
+		"title": "Oyun & Hız QoS",
 		"order": 58,
 		"action": {
 			"type": "view",

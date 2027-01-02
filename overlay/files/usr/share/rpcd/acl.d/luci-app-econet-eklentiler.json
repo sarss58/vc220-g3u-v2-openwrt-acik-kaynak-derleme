@@ -1,0 +1,47 @@
+{
+	"luci-app-econet-eklentiler": {
+		"description": "EcoNet VC220-G3u v2 Eklenti Merkezi ve kolay WireGuard yonetimi",
+		"read": {
+			"file": {
+				"/proc/meminfo": [ "read" ],
+				"/proc/swaps": [ "read" ],
+				"/proc/filesystems": [ "read" ],
+				"/proc/modules": [ "read" ],
+				"/sys/block/zram0/disksize": [ "read" ],
+				"/sys/block/zram0/comp_algorithm": [ "read" ],
+				"/sys/block/zram0/mm_stat": [ "read" ],
+				"/dev/net/tun": [ "stat" ]
+			},
+			"uci": [
+				"adblock-fast",
+				"https-dns-proxy",
+				"ddns",
+				"upnpd",
+				"p910nd",
+				"network",
+				"firewall"
+			],
+			"ubus": {
+				"file": [ "read", "stat" ],
+				"uci": [ "get" ],
+				"luci": [ "getInitList" ],
+				"luci.wireguard": [ "getWgInstances" ]
+			}
+		},
+		"write": {
+			"uci": [
+				"adblock-fast",
+				"https-dns-proxy",
+				"upnpd",
+				"network",
+				"firewall"
+			],
+			"ubus": {
+				"rc": [ "init" ],
+				"luci": [ "setInitAction" ],
+				"uci": [ "add", "set", "delete", "commit", "apply", "confirm" ],
+				"luci.wireguard": [ "generateKeyPair", "getPublicAndPrivateKeyFromPrivate", "generatePsk" ]
+			}
+		}
+	}
+}

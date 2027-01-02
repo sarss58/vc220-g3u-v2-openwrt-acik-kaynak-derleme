@@ -1,0 +1,32 @@
+{
+	"admin/status/dsl/spectrum": {
+		"depends": { "fs": { "/nonexistent/.vc220_hidden": "file" } }
+	},
+	"admin/status/wireguard": {
+		"depends": { "fs": { "/nonexistent/.vc220_hidden": "file" } }
+	},
+	"admin/system/plugins": {
+		"depends": { "fs": { "/nonexistent/.vc220_hidden": "file" } }
+	},
+	"admin/system/mounts": {
+		"depends": { "fs": { "/nonexistent/.vc220_hidden": "file" } }
+	},
+	"admin/services/adblock-fast": {
+		"depends": { "fs": { "/nonexistent/.vc220_hidden": "file" } }
+	},
+	"admin/services/https-dns-proxy": {
+		"depends": { "fs": { "/nonexistent/.vc220_hidden": "file" } }
+	},
+	"admin/services/ddns": {
+		"depends": { "fs": { "/nonexistent/.vc220_hidden": "file" } }
+	},
+	"admin/services/upnp": {
+		"depends": { "fs": { "/nonexistent/.vc220_hidden": "file" } }
+	},
+	"admin/services/wol": {
+		"depends": { "fs": { "/nonexistent/.vc220_hidden": "file" } }
+	},
+	"admin/services/p910nd": {
+		"depends": { "fs": { "/nonexistent/.vc220_hidden": "file" } }
+	}
+}
